@@ -3969,6 +3969,8 @@ void CGameContext::RegisterDDRaceCommands()
 	Console()->Register("shotgun", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConShotgun, this, "Gives a shotgun to you");
 	Console()->Register("grenade", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConGrenade, this, "Gives a grenade launcher to you");
 	Console()->Register("laser", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
+	Console()->Register("flashlight", "", CFGFLAG_SERVER | CFGFLAG_CHAT | CMDFLAG_TEST, ConFlashlight, this, "Toggles 80-ray laser flashlight");
+	Console()->Register("shockwave", "", CFGFLAG_SERVER | CFGFLAG_CHAT | CMDFLAG_TEST, ConShockwave, this, "Toggles shockwave gun");
 	Console()->Register("rifle", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
 	Console()->Register("jetpack", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConJetpack, this, "Gives jetpack to you");
 	Console()->Register("setjumps", "i[jumps]", CFGFLAG_SERVER | CMDFLAG_TEST, ConSetJumps, this, "Gives you as many jumps as you specify");
@@ -5513,3 +5515,35 @@ void CGameContext::ReinitPlayerMap(int ClientId, bool Timeout)
 	SixupCfg.m_ClearSlots = true;
 	m_PlayerMapping.InitPlayerMap(ClientId, SixupCfg);
 }
+void CGameContext::ConFlashlight(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	CCharacter *pChr = pSelf->GetPlayerChar(pResult->m_ClientId);
+	if(!pChr)
+		return;
+
+	pChr->m_HasFlashlight = !pChr->m_HasFlashlight;
+	if(pChr->m_HasFlashlight)
+	{
+		pChr->GiveWeapon(WEAPON_LASER);
+		pChr->SetWeapon(WEAPON_LASER);
+	}
+	pSelf->SendChatTarget(pResult->m_ClientId, pChr->m_HasFlashlight ? "Laser flashlight enabled (hold LMB with laser)" : "Laser flashlight disabled");
+}
+
+void CGameContext::ConShockwave(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	CCharacter *pChr = pSelf->GetPlayerChar(pResult->m_ClientId);
+	if(!pChr)
+		return;
+
+	pChr->m_HasShockwave = !pChr->m_HasShockwave;
+	if(pChr->m_HasShockwave)
+	{
+		pChr->GiveWeapon(WEAPON_GUN);
+		pChr->SetWeapon(WEAPON_GUN);
+	}
+	pSelf->SendChatTarget(pResult->m_ClientId, pChr->m_HasShockwave ? "Shockwave gun enabled (fire with pistol)" : "Shockwave gun disabled");
+}
+
