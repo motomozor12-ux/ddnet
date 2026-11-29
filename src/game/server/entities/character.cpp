@@ -55,11 +55,18 @@ CCharacter::CCharacter(CGameWorld *pWorld, CNetObj_PlayerInput LastInput) :
 
 	for(auto &Id : m_aUntranslatedId)
 		Id = Server()->SnapNewId();
+
+	for(auto &Id : m_aFlashlightIds)
+		Id = Server()->SnapNewId();
 }
 
 CCharacter::~CCharacter()
 {
 	for(auto Id : m_aUntranslatedId)
+		if(Id)
+			Server()->SnapFreeId(*Id);
+
+	for(auto Id : m_aFlashlightIds)
 		if(Id)
 			Server()->SnapFreeId(*Id);
 }
@@ -287,6 +294,7 @@ void CCharacter::HandleJetpack()
 	{
 	case WEAPON_GUN:
 	{
+		
 		if(m_Core.m_Jetpack)
 		{
 			float Strength = GetTuning(m_TuneZone)->m_JetpackStrength;
@@ -572,6 +580,29 @@ void CCharacter::FireWeapon()
 
 	case WEAPON_GUN:
 	{
+			if(m_HasShockwave)
+		{
+			GameServer()->CreateExplosion(ProjStartPos, m_pPlayer->GetCid(), WEAPON_GUN, true, Team(), TeamMask());
+			GameServer()->CreateSound(m_Pos, SOUND_GRENADE_EXPLODE, TeamMask());
+
+			CEntity *apEnts[MAX_CLIENTS];
+			float Radius = 220.0f;
+			int Num = GameServer()->m_World.FindEntities(ProjStartPos, Radius, apEnts, MAX_CLIENTS, CGameWorld::ENTTYPE_CHARACTER);
+			for(int i = 0; i < Num; ++i)
+			{
+				auto *pTarget = static_cast<CCharacter *>(apEnts[i]);
+				if(!pTarget->IsAlive() || (pTarget != this && !CanCollide(pTarget->GetPlayer()->GetCid())))
+					continue;
+
+				vec2 Diff = pTarget->m_Pos - ProjStartPos;
+				float Dist = length(Diff);
+				vec2 PushDir = Dist > 0.001f ? normalize(Diff) : (pTarget == this ? -Direction : vec2(0.0f, -1.0f));
+				float Factor = 1.0f - std::clamp(Dist / Radius, 0.0f, 1.0f);
+				pTarget->AddVelocity(PushDir * (24.0f * Factor + 6.0f));
+			}
+			break;
+		}
+
 		if(!m_Core.m_Jetpack || !m_pPlayer->m_NinjaJetpack || m_Core.m_HasTelegunGun)
 		{
 			int Lifetime = (int)(Server()->TickSpeed() * GetTuning(m_TuneZone)->m_GunLifetime);
@@ -626,6 +657,9 @@ void CCharacter::FireWeapon()
 
 	case WEAPON_LASER:
 	{
+		if(m_HasFlashlight)
+			break;
+
 		float LaserReach = GetTuning(m_TuneZone)->m_LaserReach;
 
 		new CLaser(GameWorld(), m_Pos, Direction, LaserReach, m_pPlayer->GetCid(), WEAPON_LASER);
@@ -1394,6 +1428,28 @@ void CCharacter::Snap(int SnappingClient)
 
 	// OVERRIDE_NONE is the default value, the object is zeroed, so it would incorrectly become 0
 	DDNetCharacter.m_TuneZoneOverride = TuneZone::OVERRIDE_NONE;
+	if(m_HasFlashlight && m_Core.m_ActiveWeapon == WEAPON_LASER && (m_LatestInput.m_Fire & 1) && !m_FreezeTime && !m_Core.m_DeepFrozen)
+	{
+		CSnapContext SnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient);
+		vec2 AimDir = normalize(vec2(m_LatestInput.m_TargetX, m_LatestInput.m_TargetY));
+		float BaseAngle = std::atan2(AimDir.y, AimDir.x);
+		float SpreadRad = 45.0f * pi / 180.0f;
+		float MaxRange = 1500.0f;
+
+		for(int i = 0; i < NUM_FLASHLIGHT_RAYS; i++)
+		{
+			if(!m_aFlashlightIds[i])
+				continue;
+
+			float T = (float)i / (float)(NUM_FLASHLIGHT_RAYS - 1) - 0.5f;
+			float RayAngle = BaseAngle + T * SpreadRad;
+			vec2 RayDir(std::cos(RayAngle), std::sin(RayAngle));
+			vec2 EndPos = m_Pos + RayDir * MaxRange;
+			Collision()->IntersectLine(m_Pos, EndPos, &EndPos, nullptr);
+
+			GameServer()->SnapLaserObject(SnapContext, *m_aFlashlightIds[i], EndPos, m_Pos, Server()->Tick(), TranslatedId, LASERTYPE_RIFLE);
+		}
+	}
 
 	Server()->SnapNewItem(TranslatedId, DDNetCharacter);
 }
