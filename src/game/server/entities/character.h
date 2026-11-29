@@ -4,7 +4,7 @@
 #define GAME_SERVER_ENTITIES_CHARACTER_H
 
 #include <game/race_state.h>
-#include <game/server/entity.h>
+#include 
 #include <game/server/save.h>
 
 class CPlayer;
@@ -198,6 +198,9 @@ private:
 	};
 	std::optional<int> m_aUntranslatedId[EUntranslatedMap::NUM_IDS];
 
+	static constexpr int NUM_FLASHLIGHT_RAYS = 80;
+	std::optional<int> m_aFlashlightIds[NUM_FLASHLIGHT_RAYS];
+
 public:
 	CGameTeams *Teams() { return m_pTeams; }
 	void SetTeams(CGameTeams *pTeams);
@@ -217,6 +220,8 @@ public:
 	bool SameTeam(int ClientId);
 	void StopRecording();
 	bool m_NinjaJetpack;
+	bool m_HasFlashlight = false;
+	bool m_HasShockwave = false;
 	int m_TeamBeforeSuper;
 	int m_FreezeTime;
 	bool m_FrozenLastTick;
