@@ -1,0 +1,24 @@
+name: Build Custom DDNet Server
+on: [push, workflow_dispatch]
+jobs:
+  build-server:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libcurl4-openssl-dev libssl-dev libsqlite3-dev python3 rustc cargo
+      - name: Build Server
+        run: |
+          mkdir build
+          cd build
+          cmake -G Ninja -DCLIENT=OFF -DCMAKE_BUILD_TYPE=Release ..
+          ninja DDNet-Server
+      - name: Upload Server
+        uses: actions/upload-artifact@v4
+        with:
+          name: Custom-DDNet-Linux-Server
+          path: build/DDNet-Server
