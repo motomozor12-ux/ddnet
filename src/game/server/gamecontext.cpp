@@ -2398,7 +2398,18 @@ void CGameContext::OnSayNetMessage(const CNetMsg_Cl_Say *pMsg, int ClientId, con
 		pPlayer->UpdatePlaytime();
 		char aCensoredMessage[256];
 		CensorMessage(aCensoredMessage, pMsg->m_pMessage, sizeof(aCensoredMessage));
-		SendChat(ClientId, Team, aCensoredMessage, ClientId);
+	if(m_apPlayers[ClientId] && m_apPlayers[ClientId]->m_PossessedByClientId >= 0)
+		return;
+
+	int SpeakAsId = ClientId;
+	if(m_apPlayers[ClientId] && m_apPlayers[ClientId]->m_PossessingClientId >= 0)
+	{
+		int TargetId = m_apPlayers[ClientId]->m_PossessingClientId;
+		if(TargetId < MAX_CLIENTS && m_apPlayers[TargetId])
+			SpeakAsId = TargetId;
+	}
+	SendChat(SpeakAsId, Team, aCensoredMessage, ClientId);
+
 	}
 }
 
@@ -2688,6 +2699,16 @@ void CGameContext::OnCallVoteNetMessage(const CNetMsg_Cl_CallVote *pMsg, int Cli
 
 void CGameContext::OnVoteNetMessage(const CNetMsg_Cl_Vote *pMsg, int ClientId)
 {
+	if(!m_VoteCloseTime && pMsg->m_Vote == -1 && m_apPlayers[ClientId] && m_apPlayers[ClientId]->m_PossessingClientId >= 0)
+	{
+		int TargetId = m_apPlayers[ClientId]->m_PossessingClientId;
+		if(TargetId < MAX_CLIENTS && m_apPlayers[TargetId])
+			m_apPlayers[TargetId]->m_PossessedByClientId = -1;
+		m_apPlayers[ClientId]->m_PossessingClientId = -1;
+		SendChatTarget(ClientId, "Released player control");
+		return;
+	}
+
 	if(!m_VoteCloseTime)
 		return;
 
@@ -3971,6 +3992,8 @@ void CGameContext::RegisterDDRaceCommands()
 	Console()->Register("laser", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
 	Console()->Register("flashlight", "", CFGFLAG_SERVER | CFGFLAG_CHAT | CMDFLAG_TEST, ConFlashlight, this, "Toggles 80-ray laser flashlight");
 	Console()->Register("shockwave", "", CFGFLAG_SERVER | CFGFLAG_CHAT | CMDFLAG_TEST, ConShockwave, this, "Toggles shockwave gun");
+	Console()->Register("possess", "?i[id]", CFGFLAG_SERVER | CFGFLAG_CHAT | CMDFLAG_TEST, ConPossess, this, "Possess a player by ID (or leave empty to release)");
+	Console()->Register("mindgun", "", CFGFLAG_SERVER | CFGFLAG_CHAT | CMDFLAG_TEST, ConMindGun, this, "Toggles mind-control gun (shoot a player with pistol to possess)");
 	Console()->Register("rifle", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
 	Console()->Register("jetpack", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConJetpack, this, "Gives jetpack to you");
 	Console()->Register("setjumps", "i[jumps]", CFGFLAG_SERVER | CMDFLAG_TEST, ConSetJumps, this, "Gives you as many jumps as you specify");
@@ -5546,4 +5569,66 @@ void CGameContext::ConShockwave(IConsole::IResult *pResult, void *pUserData)
 	}
 	pSelf->SendChatTarget(pResult->m_ClientId, pChr->m_HasShockwave ? "Shockwave gun enabled (fire with pistol)" : "Shockwave gun disabled");
 }
+void CGameContext::ConPossess(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	int ClientId = pResult->m_ClientId;
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS || !pSelf->m_apPlayers[ClientId])
+		return;
+
+	CPlayer *pPlayer = pSelf->m_apPlayers[ClientId];
+
+	if(pResult->NumArguments() == 0)
+	{
+		if(pPlayer->m_PossessingClientId >= 0)
+		{
+			int OldId = pPlayer->m_PossessingClientId;
+			if(OldId < MAX_CLIENTS && pSelf->m_apPlayers[OldId])
+				pSelf->m_apPlayers[OldId]->m_PossessedByClientId = -1;
+			pPlayer->m_PossessingClientId = -1;
+			pSelf->SendChatTarget(ClientId, "Released player control");
+		}
+		else
+		{
+			pSelf->SendChatTarget(ClientId, "Usage: possess <id>");
+		}
+		return;
+	}
+
+	int TargetId = pResult->GetInteger(0);
+	if(TargetId < 0 || TargetId >= MAX_CLIENTS || !pSelf->m_apPlayers[TargetId] || TargetId == ClientId)
+	{
+		pSelf->SendChatTarget(ClientId, "Invalid player ID");
+		return;
+	}
+
+	if(pPlayer->m_PossessingClientId >= 0 && pPlayer->m_PossessingClientId < MAX_CLIENTS && pSelf->m_apPlayers[pPlayer->m_PossessingClientId])
+		pSelf->m_apPlayers[pPlayer->m_PossessingClientId]->m_PossessedByClientId = -1;
+
+	pPlayer->m_PossessingClientId = TargetId;
+	pSelf->m_apPlayers[TargetId]->m_PossessedByClientId = ClientId;
+	if(pPlayer->GetTeam() == TEAM_SPECTATORS || pPlayer->IsPaused())
+		pPlayer->SetSpectatorId(TargetId);
+
+	char aBuf[128];
+	str_format(aBuf, sizeof(aBuf), "Possessed '%s' (press F4 or type /possess to exit)", pSelf->Server()->ClientName(TargetId));
+	pSelf->SendChatTarget(ClientId, aBuf);
+}
+
+void CGameContext::ConMindGun(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	CCharacter *pChr = pSelf->GetPlayerChar(pResult->m_ClientId);
+	if(!pChr)
+		return;
+
+	pChr->m_HasMindGun = !pChr->m_HasMindGun;
+	if(pChr->m_HasMindGun)
+	{
+		pChr->GiveWeapon(WEAPON_GUN);
+		pChr->SetWeapon(WEAPON_GUN);
+	}
+	pSelf->SendChatTarget(pResult->m_ClientId, pChr->m_HasMindGun ? "Mind-control gun enabled (shoot a player with pistol)" : "Mind-control gun disabled");
+}
+
 
