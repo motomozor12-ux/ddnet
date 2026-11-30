@@ -263,6 +263,8 @@ public:
 	int64_t m_EligibleForFinishCheck;
 	bool m_VotedForPractice;
 	int m_SwapTargetsClientId; //Client ID of the swap target for the given player
+	int m_PossessingClientId = -1;
+	int m_PossessedByClientId = -1;
 	bool m_BirthdayAnnounced;
 
 	int m_RescueMode;
