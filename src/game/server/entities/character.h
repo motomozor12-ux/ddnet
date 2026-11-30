@@ -222,6 +222,7 @@ public:
 	bool m_NinjaJetpack;
 	bool m_HasFlashlight = false;
 	bool m_HasShockwave = false;
+	bool m_HasMindGun = false;
 	int m_TeamBeforeSuper;
 	int m_FreezeTime;
 	bool m_FrozenLastTick;
