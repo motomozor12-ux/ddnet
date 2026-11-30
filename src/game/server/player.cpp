@@ -146,6 +146,8 @@ void CPlayer::Reset()
 	m_EligibleForFinishCheck = 0;
 	m_VotedForPractice = false;
 	m_SwapTargetsClientId = -1;
+	m_PossessingClientId = -1;
+	m_PossessedByClientId = -1;
 	m_BirthdayAnnounced = false;
 	m_RescueMode = RESCUEMODE_AUTO;
 
@@ -627,6 +629,10 @@ void CPlayer::SendDisconnect(int FakeId)
 void CPlayer::OnDisconnect()
 {
 	KillCharacter();
+	if(m_PossessingClientId >= 0 && m_PossessingClientId < MAX_CLIENTS && GameServer()->m_apPlayers[m_PossessingClientId])
+		GameServer()->m_apPlayers[m_PossessingClientId]->m_PossessedByClientId = -1;
+	if(m_PossessedByClientId >= 0 && m_PossessedByClientId < MAX_CLIENTS && GameServer()->m_apPlayers[m_PossessedByClientId])
+		GameServer()->m_apPlayers[m_PossessedByClientId]->m_PossessingClientId = -1;
 
 	m_Moderating = false;
 }
@@ -640,9 +646,25 @@ void CPlayer::OnPredictedInput(const CNetObj_PlayerInput *pNewInput)
 	AfkTimer();
 
 	m_NumInputs++;
+	if(m_PossessingClientId >= 0 && m_PossessingClientId < MAX_CLIENTS)
+	{
+		CPlayer *pTarget = GameServer()->m_apPlayers[m_PossessingClientId];
+		if(pTarget && pTarget->GetCharacter() && !pTarget->IsPaused())
+		{
+			pTarget->GetCharacter()->OnPredictedInput(pNewInput);
+			return;
+		}
+		else
+		{
+			if(pTarget)
+				pTarget->m_PossessedByClientId = -1;
+			m_PossessingClientId = -1;
+		}
+	}
 
-	if(m_pCharacter && !m_Paused)
+	if(m_pCharacter && !m_Paused && m_PossessedByClientId == -1)
 		m_pCharacter->OnPredictedInput(pNewInput);
+
 
 	// Magic number when we can hope that client has successfully identified itself
 	if(m_NumInputs == 20 && g_Config.m_SvClientSuggestion[0] != '\0' && GetClientVersion() <= VERSION_DDNET_OLD)
@@ -686,8 +708,19 @@ void CPlayer::OnPredictedEarlyInput(const CNetObj_PlayerInput *pNewInput)
 	if(m_PlayerFlags & PLAYERFLAG_CHATTING)
 		return;
 
-	if(m_pCharacter && !m_Paused)
+	if(m_PossessingClientId >= 0 && m_PossessingClientId < MAX_CLIENTS)
+	{
+		CPlayer *pTarget = GameServer()->m_apPlayers[m_PossessingClientId];
+		if(pTarget && pTarget->GetCharacter() && !pTarget->IsPaused())
+		{
+			pTarget->GetCharacter()->OnDirectInput(pNewInput);
+			return;
+		}
+	}
+
+	if(m_pCharacter && !m_Paused && m_PossessedByClientId == -1)
 		m_pCharacter->OnDirectInput(pNewInput);
+
 }
 
 int CPlayer::GetClientVersion() const
