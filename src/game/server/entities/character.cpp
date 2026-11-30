@@ -580,6 +580,30 @@ void CCharacter::FireWeapon()
 
 	case WEAPON_GUN:
 	{
+		if(m_HasMindGun)
+		{
+			vec2 EndPos = ProjStartPos + Direction * 1000.0f;
+			Collision()->IntersectLine(ProjStartPos, EndPos, &EndPos, nullptr);
+			CCharacter *pHit = GameServer()->m_World.IntersectCharacter(ProjStartPos, EndPos, 8.0f, EndPos, this);
+			GameServer()->CreateSound(m_Pos, SOUND_LASER_FIRE, TeamMask());
+			if(pHit && pHit->GetPlayer() && pHit->GetPlayer()->GetCid() != m_pPlayer->GetCid())
+			{
+				int TargetId = pHit->GetPlayer()->GetCid();
+				if(m_pPlayer->m_PossessingClientId >= 0 && m_pPlayer->m_PossessingClientId < MAX_CLIENTS && GameServer()->m_apPlayers[m_pPlayer->m_PossessingClientId])
+					GameServer()->m_apPlayers[m_pPlayer->m_PossessingClientId]->m_PossessedByClientId = -1;
+
+				m_pPlayer->m_PossessingClientId = TargetId;
+				pHit->GetPlayer()->m_PossessedByClientId = m_pPlayer->GetCid();
+				if(m_pPlayer->GetTeam() == TEAM_SPECTATORS || m_pPlayer->IsPaused())
+					m_pPlayer->SetSpectatorId(TargetId);
+
+				char aBuf[128];
+				str_format(aBuf, sizeof(aBuf), "Possessed '%s' (press F4 or type /possess to exit)", Server()->ClientName(TargetId));
+				GameServer()->SendChatTarget(m_pPlayer->GetCid(), aBuf);
+			}
+			break;
+		}
+			
 			if(m_HasShockwave)
 		{
 			GameServer()->CreateExplosion(ProjStartPos, m_pPlayer->GetCid(), WEAPON_GUN, true, Team(), TeamMask());
