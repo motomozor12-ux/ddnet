@@ -472,6 +472,8 @@ private:
 	static void ConLaser(IConsole::IResult *pResult, void *pUserData);
 	static void ConFlashlight(IConsole::IResult *pResult, void *pUserData);
 	static void ConShockwave(IConsole::IResult *pResult, void *pUserData);
+	static void ConPossess(IConsole::IResult *pResult, void *pUserData);
+	static void ConMindGun(IConsole::IResult *pResult, void *pUserData);
 	static void ConJetpack(IConsole::IResult *pResult, void *pUserData);
 	static void ConEndlessJump(IConsole::IResult *pResult, void *pUserData);
 	static void ConSetJumps(IConsole::IResult *pResult, void *pUserData);
