@@ -1487,23 +1487,18 @@ void CCharacter::Snap(int SnappingClient)
 
 	// OVERRIDE_NONE is the default value, the object is zeroed, so it would incorrectly become 0
 	DDNetCharacter.m_TuneZoneOverride = TuneZone::OVERRIDE_NONE;
-	if(m_FireballActive)
+		if(m_FireballActive)
 	{
+		CSnapContext SnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient);
 		for(const auto &Orb : m_aFireballOrbs)
 		{
 			if(!Orb.m_Active || !Orb.m_SnapId)
 				continue;
 
-			CNetObj_Projectile Proj = {};
-			Proj.m_X = round_to_int(Orb.m_Pos.x);
-			Proj.m_Y = round_to_int(Orb.m_Pos.y);
-			Proj.m_VelX = 1;
-			Proj.m_VelY = -1;
-			Proj.m_Type = WEAPON_GRENADE;
-			Proj.m_StartTick = Server()->Tick() - 2;
-			Server()->SnapNewItem(*Orb.m_SnapId, Proj);
+			GameServer()->SnapLaserObject(SnapContext, *Orb.m_SnapId, Orb.m_Pos, Orb.m_Pos, Server()->Tick(), TranslatedId, LASERTYPE_SHOTGUN);
 		}
 	}
+
 
 	Server()->SnapNewItem(TranslatedId, DDNetCharacter);
 }
