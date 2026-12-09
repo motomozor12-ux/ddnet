@@ -55,8 +55,8 @@ CCharacter::CCharacter(CGameWorld *pWorld, CNetObj_PlayerInput LastInput) :
 
 	for(auto &Id : m_aUntranslatedId)
 		Id = Server()->SnapNewId();
-	for(auto &Id : m_aUntranslatedId)
-		Id = Server()->SnapNewId();
+	for(auto &Orb : m_aFireballOrbs)
+		Orb.m_SnapId = Server()->SnapNewId();
 }
 
 CCharacter::~CCharacter()
