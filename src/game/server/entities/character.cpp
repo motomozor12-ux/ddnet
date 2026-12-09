@@ -1497,10 +1497,10 @@ void CCharacter::Snap(int SnappingClient)
 			CNetObj_Projectile Proj = {};
 			Proj.m_X = round_to_int(Orb.m_Pos.x);
 			Proj.m_Y = round_to_int(Orb.m_Pos.y);
-			Proj.m_VelX = 0;
-			Proj.m_VelY = 0;
+			Proj.m_VelX = 1;
+			Proj.m_VelY = -1;
 			Proj.m_Type = WEAPON_GRENADE;
-			Proj.m_StartTick = Server()->Tick();
+			Proj.m_StartTick = Server()->Tick() - 2;
 			Server()->SnapNewItem(*Orb.m_SnapId, Proj);
 		}
 	}
