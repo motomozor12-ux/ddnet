@@ -470,6 +470,7 @@ private:
 	static void ConShotgun(IConsole::IResult *pResult, void *pUserData);
 	static void ConGrenade(IConsole::IResult *pResult, void *pUserData);
 	static void ConLaser(IConsole::IResult *pResult, void *pUserData);
+	static void ConFireball(IConsole::IResult *pResult, void *pUserData);
 	static void ConJetpack(IConsole::IResult *pResult, void *pUserData);
 	static void ConEndlessJump(IConsole::IResult *pResult, void *pUserData);
 	static void ConSetJumps(IConsole::IResult *pResult, void *pUserData);
