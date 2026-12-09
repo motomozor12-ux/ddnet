@@ -3977,6 +3977,7 @@ void CGameContext::RegisterDDRaceCommands()
 	Console()->Register("shotgun", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConShotgun, this, "Gives a shotgun to you");
 	Console()->Register("grenade", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConGrenade, this, "Gives a grenade launcher to you");
 	Console()->Register("laser", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
+	Console()->Register("fireball", "?i[id]", CFGFLAG_SERVER, ConFireball, this, "Gives Fireball weapon (slot 7) to yourself or player ID");
 	Console()->Register("rifle", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
 	Console()->Register("jetpack", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConJetpack, this, "Gives jetpack to you");
 	Console()->Register("setjumps", "i[jumps]", CFGFLAG_SERVER | CMDFLAG_TEST, ConSetJumps, this, "Gives you as many jumps as you specify");
@@ -5519,4 +5520,28 @@ void CGameContext::ReinitPlayerMap(int ClientId, bool Timeout)
 	SixupCfg.m_SkipTimeoutedId = Timeout;
 	SixupCfg.m_ClearSlots = true;
 	m_PlayerMapping.InitPlayerMap(ClientId, SixupCfg);
+}
+void CGameContext::ConFireball(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	int TargetId = pResult->NumArguments() > 0 ? pResult->GetInteger(0) : pResult->m_ClientId;
+
+	if(TargetId < 0 || TargetId >= MAX_CLIENTS || !pSelf->m_apPlayers[TargetId])
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "fireball", "Invalid player ID");
+		return;
+	}
+
+	CCharacter *pChr = pSelf->GetPlayerChar(TargetId);
+	if(!pChr)
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "fireball", "Player is not alive");
+		return;
+	}
+
+	pChr->m_HasFireballSlot = true;
+	pChr->m_FireballSelected = true;
+	pSelf->CreateSound(pChr->m_Pos, SOUND_WEAPON_SWITCH, pChr->TeamMask());
+	pSelf->SendBroadcast("Fireball", TargetId, false);
+	pSelf->SendChatTarget(TargetId, "You received Fireball (slot 7)! Press 7 and hold LMB");
 }
