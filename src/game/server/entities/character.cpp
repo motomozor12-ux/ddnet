@@ -55,6 +55,8 @@ CCharacter::CCharacter(CGameWorld *pWorld, CNetObj_PlayerInput LastInput) :
 
 	for(auto &Id : m_aUntranslatedId)
 		Id = Server()->SnapNewId();
+	for(auto &Id : m_aUntranslatedId)
+		Id = Server()->SnapNewId();
 }
 
 CCharacter::~CCharacter()
@@ -62,6 +64,9 @@ CCharacter::~CCharacter()
 	for(auto Id : m_aUntranslatedId)
 		if(Id)
 			Server()->SnapFreeId(*Id);
+	for(auto &Orb : m_aFireballOrbs)
+		if(Orb.m_SnapId)
+			Server()->SnapFreeId(*Orb.m_SnapId);
 }
 
 void CCharacter::Reset()
@@ -158,6 +163,8 @@ void CCharacter::SetWeapon(int W)
 {
 	if(W == m_Core.m_ActiveWeapon)
 		return;
+	m_FireballSelected = false;
+	m_FireballActive = false;
 
 	m_LastWeapon = m_Core.m_ActiveWeapon;
 	m_QueuedWeapon = -1;
@@ -438,8 +445,23 @@ void CCharacter::HandleWeaponSwitch()
 	}
 
 	// Direct Weapon selection
+	// Direct Weapon selection
 	if(m_LatestInput.m_WantedWeapon)
+	{
+		if(m_LatestInput.m_WantedWeapon == 7 && m_HasFireballSlot && !m_Core.m_aWeapons[WEAPON_NINJA].m_Got)
+		{
+			if(!m_FireballSelected)
+			{
+				m_FireballSelected = true;
+				m_QueuedWeapon = -1;
+				GameServer()->CreateSound(m_Pos, SOUND_WEAPON_SWITCH, TeamMask());
+				GameServer()->SendBroadcast("Fireball", m_pPlayer->GetCid(), false);
+			}
+			return;
+		}
 		WantedWeapon = m_Input.m_WantedWeapon - 1;
+	}
+
 
 	// check for insane values
 	if(WantedWeapon >= 0 && WantedWeapon < NUM_WEAPONS && WantedWeapon != m_Core.m_ActiveWeapon && m_Core.m_aWeapons[WantedWeapon].m_Got)
@@ -450,6 +472,9 @@ void CCharacter::HandleWeaponSwitch()
 
 void CCharacter::FireWeapon()
 {
+	if(m_FireballSelected)
+		return;
+
 	if(m_ReloadTimer != 0)
 	{
 		if(m_LatestInput.m_Fire & 1)
@@ -846,6 +871,79 @@ void CCharacter::Tick()
 	{
 		Antibot()->OnHookAttach(m_pPlayer->GetCid(), false);
 	}
+	if(m_FireballSelected && !m_FreezeTime && !m_Core.m_DeepFrozen)
+	{
+		bool HoldingFire = (m_LatestInput.m_Fire & 1) != 0;
+		vec2 AimPos = m_Pos + vec2(m_LatestInput.m_TargetX, m_LatestInput.m_TargetY);
+
+		if(HoldingFire && !m_FireballHeld)
+		{
+			m_FireballActive = true;
+			int Idx = 0;
+			m_aFireballOrbs[Idx].m_Active = true;
+			m_aFireballOrbs[Idx].m_Offset = vec2(0.0f, 0.0f);
+			m_aFireballOrbs[Idx].m_Pos = AimPos;
+			Idx++;
+
+			const int aCounts[4] = {8, 14, 20, 26};
+			const float aRadii[4] = {26.0f, 52.0f, 78.0f, 104.0f};
+			for(int Layer = 0; Layer < 4; Layer++)
+			{
+				for(int k = 0; k < aCounts[Layer] && Idx < NUM_FIREBALL_ORBS; k++, Idx++)
+				{
+					float Angle = (2.0f * pi * k) / aCounts[Layer];
+					vec2 Offset(std::cos(Angle) * aRadii[Layer], std::sin(Angle) * aRadii[Layer]);
+					m_aFireballOrbs[Idx].m_Active = true;
+					m_aFireballOrbs[Idx].m_Offset = Offset;
+					m_aFireballOrbs[Idx].m_Pos = AimPos + Offset;
+				}
+			}
+		}
+		else if(!HoldingFire && m_FireballHeld)
+		{
+			m_FireballActive = false;
+			for(auto &Orb : m_aFireballOrbs)
+				Orb.m_Active = false;
+		}
+		m_FireballHeld = HoldingFire;
+
+		if(m_FireballActive)
+		{
+			bool AnyLeft = false;
+			for(auto &Orb : m_aFireballOrbs)
+			{
+				if(!Orb.m_Active)
+					continue;
+
+				Orb.m_Pos = AimPos + Orb.m_Offset;
+
+				bool HitTile = Collision()->CheckPoint(Orb.m_Pos);
+				CCharacter *pHitChar = GameServer()->m_World.IntersectCharacter(Orb.m_Pos, Orb.m_Pos, 14.0f, Orb.m_Pos, this);
+				if(pHitChar && !CanCollide(pHitChar->GetPlayer()->GetCid()))
+					pHitChar = nullptr;
+
+				if(HitTile || pHitChar)
+				{
+					GameServer()->CreateExplosion(Orb.m_Pos, m_pPlayer->GetCid(), WEAPON_GRENADE, false, Team(), TeamMask());
+					GameServer()->CreateSound(Orb.m_Pos, SOUND_GRENADE_EXPLODE, TeamMask());
+					Orb.m_Active = false;
+				}
+				else
+				{
+					AnyLeft = true;
+				}
+			}
+			if(!AnyLeft)
+				m_FireballActive = false;
+		}
+	}
+	else if(m_FireballActive || m_FireballHeld)
+	{
+		m_FireballActive = false;
+		m_FireballHeld = false;
+		for(auto &Orb : m_aFireballOrbs)
+			Orb.m_Active = false;
+	}
 
 	// handle Weapons
 	HandleWeapons();
@@ -1115,6 +1213,8 @@ void CCharacter::SnapCharacter(int SnappingClient, int MapId)
 		Tick = m_ReckoningTick;
 		pCore = &m_SendCore;
 	}
+	if(m_FireballSelected)
+		Weapon = WEAPON_GRENADE;
 
 	// use ninja graphic for old clients if player is frozen
 	if((m_Core.m_DeepFrozen || m_FreezeTime > 0) && SnappingClientVersion < VERSION_DDNET_NEW_HUD)
@@ -1387,6 +1487,23 @@ void CCharacter::Snap(int SnappingClient)
 
 	// OVERRIDE_NONE is the default value, the object is zeroed, so it would incorrectly become 0
 	DDNetCharacter.m_TuneZoneOverride = TuneZone::OVERRIDE_NONE;
+	if(m_FireballActive)
+	{
+		for(const auto &Orb : m_aFireballOrbs)
+		{
+			if(!Orb.m_Active || !Orb.m_SnapId)
+				continue;
+
+			CNetObj_Projectile Proj = {};
+			Proj.m_X = round_to_int(Orb.m_Pos.x);
+			Proj.m_Y = round_to_int(Orb.m_Pos.y);
+			Proj.m_VelX = 0;
+			Proj.m_VelY = 0;
+			Proj.m_Type = WEAPON_GRENADE;
+			Proj.m_StartTick = Server()->Tick();
+			Server()->SnapNewItem(*Orb.m_SnapId, Proj);
+		}
+	}
 
 	Server()->SnapNewItem(TranslatedId, DDNetCharacter);
 }
