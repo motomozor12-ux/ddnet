@@ -4736,10 +4736,9 @@ bool CGameContext::IsClientHighBandwidth(int ClientId) const
 CUuid CGameContext::GameUuid() const { return m_GameUuid; }
 const char *CGameContext::GameType() const
 {
-	dbg_assert(m_pController, "no controller");
-	dbg_assert(m_pController->m_pGameType, "no gametype");
-	return m_pController->m_pGameType;
+	return "TeeLabs";
 }
+
 const char *CGameContext::Version() const { return m_aVersionString; }
 const char *CGameContext::NetVersion() const { return GAME_NETVERSION; }
 
