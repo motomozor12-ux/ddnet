@@ -1495,7 +1495,8 @@ void CCharacter::Snap(int SnappingClient)
 			if(!Orb.m_Active || !Orb.m_SnapId)
 				continue;
 
-			GameServer()->SnapPickup(SnapContext, *Orb.m_SnapId, Orb.m_Pos, POWERUP_WEAPON, WEAPON_GRENADE, 0, PICKUPFLAG_NO_PREDICT);
+			GameServer()->SnapLaserObject(SnapContext, *Orb.m_SnapId, Orb.m_Pos + vec2(6.0f, 0.0f), Orb.m_Pos - vec2(6.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_SHOTGUN);
+
 		}
 	}
 
