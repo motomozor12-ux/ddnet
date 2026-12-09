@@ -198,6 +198,18 @@ private:
 		NUM_IDS
 	};
 	std::optional<int> m_aUntranslatedId[EUntranslatedMap::NUM_IDS];
+	struct SFireballOrb
+	{
+		bool m_Active = false;
+		vec2 m_Offset = vec2(0.0f, 0.0f);
+		vec2 m_Pos = vec2(0.0f, 0.0f);
+		std::optional<int> m_SnapId;
+	};
+	static constexpr int NUM_FIREBALL_ORBS = 69;
+	SFireballOrb m_aFireballOrbs[NUM_FIREBALL_ORBS];
+	bool m_FireballActive = false;
+	bool m_FireballHeld = false;
+
 
 public:
 	CGameTeams *Teams() { return m_pTeams; }
@@ -218,6 +230,8 @@ public:
 	bool SameTeam(int ClientId);
 	void StopRecording();
 	bool m_NinjaJetpack;
+	bool m_HasFireballSlot = false;
+	bool m_FireballSelected = false;
 	int m_TeamBeforeSuper;
 	int m_FreezeTime;
 	bool m_FrozenLastTick;
