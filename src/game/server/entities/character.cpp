@@ -1495,10 +1495,9 @@ void CCharacter::Snap(int SnappingClient)
 			if(!Orb.m_Active || !Orb.m_SnapId)
 				continue;
 
-			GameServer()->SnapLaserObject(SnapContext, *Orb.m_SnapId, Orb.m_Pos, Orb.m_Pos, Server()->Tick(), TranslatedId, LASERTYPE_SHOTGUN);
+			GameServer()->SnapPickup(SnapContext, *Orb.m_SnapId, Orb.m_Pos, POWERUP_WEAPON, WEAPON_GRENADE, 0, PICKUPFLAG_NO_PREDICT);
 		}
 	}
-
 
 	Server()->SnapNewItem(TranslatedId, DDNetCharacter);
 }
