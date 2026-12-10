@@ -5571,28 +5571,26 @@ bool CGameContext::SpawnZombieBot(vec2 Pos)
 	return true;
 }
 
+bool CGameContext::SpawnZombieBot(vec2 Pos)
 {
-	int BotId = -1;
-	for(int i = 0; i < 60; i++)
-
+	int HostSlot = -1;
+	for(int i = 0; i < MAX_CLIENTS; i++)
 	{
-		if(!m_apPlayers[i])
+		if(m_apPlayers[i])
 		{
-			BotId = i;
+			HostSlot = i;
 			break;
 		}
 	}
-	if(BotId == -1)
+	if(HostSlot == -1)
 		return false;
 
-	CPlayer *pBot = CreatePlayer(BotId, TEAM_GAME, false, -1);
-	if(!pBot)
-		return false;
-
-	pBot->m_IsZombieBot = true;
-	pBot->SetInitialAfk(false);
-	pBot->SetTeeInfos("cammo", true, 5635840, 5635840);
-	pBot->ForceSpawn(Pos);
+	CNetObj_PlayerInput EmptyInput = {};
+	CCharacter *pZombie = new(HostSlot) CCharacter(&m_World, EmptyInput);
+	pZombie->m_IsNpcZombie = true;
+	pZombie->Spawn(m_apPlayers[HostSlot], Pos);
+	pZombie->GiveWeapon(WEAPON_HAMMER);
+	pZombie->SetWeapon(WEAPON_HAMMER);
 	CreatePlayerSpawn(Pos);
 	return true;
 }
@@ -5611,23 +5609,23 @@ void CGameContext::ConZombie(IConsole::IResult *pResult, void *pUserData)
 	if(pSelf->SpawnZombieBot(SpawnPos))
 		pSelf->SendChat(-1, TEAM_ALL, "A Zombie has spawned!");
 	else
-		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "zombie", "No free player slots for zombie bot");
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "zombie", "No players online to host zombie entity");
 }
 
 void CGameContext::ConClearZombies(IConsole::IResult *pResult, void *pUserData)
 {
 	CGameContext *pSelf = (CGameContext *)pUserData;
-	CCharacter *pChr = (CCharacter *)pSelf->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
-	while(pChr)
+	CEntity *apEnts[MAX_CLIENTS * 4];
+	int Num = pSelf->m_World.FindEntities(vec2(0.0f, 0.0f), 1000000.0f, apEnts, MAX_CLIENTS * 4, CGameWorld::ENTTYPE_CHARACTER);
+	for(int i = 0; i < Num; i++)
 	{
-		CCharacter *pNext = (CCharacter *)pChr->TypeNext();
-		if(pChr->m_IsNpcZombie)
+		CCharacter *pChr = static_cast<CCharacter *>(apEnts[i]);
+		if(pChr && pChr->m_IsNpcZombie)
 		{
 			pSelf->CreateDeath(pChr->m_Pos, -1);
 			pSelf->m_World.RemoveEntity(pChr);
 			delete pChr;
 		}
-		pChr = pNext;
 	}
 
 	for(int i = 0; i < MAX_CLIENTS; i++)
@@ -5637,4 +5635,3 @@ void CGameContext::ConClearZombies(IConsole::IResult *pResult, void *pUserData)
 	}
 	pSelf->SendChat(-1, TEAM_ALL, "All zombies cleared and players cured!");
 }
-
