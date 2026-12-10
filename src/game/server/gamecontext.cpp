@@ -5549,6 +5549,29 @@ void CGameContext::ConFireball(IConsole::IResult *pResult, void *pUserData)
 }
 bool CGameContext::SpawnZombieBot(vec2 Pos)
 {
+	int HostSlot = -1;
+	for(int i = 0; i < MAX_CLIENTS; i++)
+	{
+		if(m_apPlayers[i])
+		{
+			HostSlot = i;
+			break;
+		}
+	}
+	if(HostSlot == -1)
+		return false;
+
+	CNetObj_PlayerInput EmptyInput = {};
+	CCharacter *pZombie = new(HostSlot) CCharacter(&m_World, EmptyInput);
+	pZombie->m_IsNpcZombie = true;
+	pZombie->Spawn(m_apPlayers[HostSlot], Pos);
+	pZombie->GiveWeapon(WEAPON_HAMMER);
+	pZombie->SetWeapon(WEAPON_HAMMER);
+	CreatePlayerSpawn(Pos);
+	return true;
+}
+
+{
 	int BotId = -1;
 	for(int i = 0; i < 60; i++)
 
@@ -5594,22 +5617,24 @@ void CGameContext::ConZombie(IConsole::IResult *pResult, void *pUserData)
 void CGameContext::ConClearZombies(IConsole::IResult *pResult, void *pUserData)
 {
 	CGameContext *pSelf = (CGameContext *)pUserData;
+	CCharacter *pChr = (CCharacter *)pSelf->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+	while(pChr)
+	{
+		CCharacter *pNext = (CCharacter *)pChr->TypeNext();
+		if(pChr->m_IsNpcZombie)
+		{
+			pSelf->CreateDeath(pChr->m_Pos, -1);
+			pSelf->m_World.RemoveEntity(pChr);
+			delete pChr;
+		}
+		pChr = pNext;
+	}
+
 	for(int i = 0; i < MAX_CLIENTS; i++)
 	{
-		CPlayer *pPl = pSelf->m_apPlayers[i];
-		if(!pPl)
-			continue;
-
-		if(pPl->m_IsZombieBot)
-		{
-			pPl->OnDisconnect();
-			delete pPl;
-			pSelf->m_apPlayers[i] = nullptr;
-		}
-		else if(pPl->m_IsInfected)
-		{
-			pPl->SetInfected(false);
-		}
+		if(pSelf->m_apPlayers[i] && pSelf->m_apPlayers[i]->m_IsInfected)
+			pSelf->m_apPlayers[i]->SetInfected(false);
 	}
 	pSelf->SendChat(-1, TEAM_ALL, "All zombies cleared and players cured!");
 }
+
