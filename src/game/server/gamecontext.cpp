@@ -3978,6 +3978,8 @@ void CGameContext::RegisterDDRaceCommands()
 	Console()->Register("grenade", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConGrenade, this, "Gives a grenade launcher to you");
 	Console()->Register("laser", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
 	Console()->Register("fireball", "?i[id]", CFGFLAG_SERVER, ConFireball, this, "Gives Fireball weapon (slot 7) to yourself or player ID");
+	Console()->Register("zombie", "", CFGFLAG_SERVER, ConZombie, this, "Spawns an AI zombie bot at your position");
+	Console()->Register("clearzombies", "", CFGFLAG_SERVER, ConClearZombies, this, "Removes all AI zombies and cures infected players");
 	Console()->Register("rifle", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
 	Console()->Register("jetpack", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConJetpack, this, "Gives jetpack to you");
 	Console()->Register("setjumps", "i[jumps]", CFGFLAG_SERVER | CMDFLAG_TEST, ConSetJumps, this, "Gives you as many jumps as you specify");
@@ -5544,4 +5546,69 @@ void CGameContext::ConFireball(IConsole::IResult *pResult, void *pUserData)
 	pSelf->CreateSound(pChr->m_Pos, SOUND_WEAPON_SWITCH, pChr->TeamMask());
 	pSelf->SendBroadcast("Fireball", TargetId, false);
 	pSelf->SendChatTarget(TargetId, "You received Fireball (slot 7)! Press 7 and hold LMB");
+}
+bool CGameContext::SpawnZombieBot(vec2 Pos)
+{
+	int BotId = -1;
+	for(int i = MAX_CLIENTS - 1; i >= 0; i--)
+	{
+		if(!m_apPlayers[i])
+		{
+			BotId = i;
+			break;
+		}
+	}
+	if(BotId == -1)
+		return false;
+
+	CPlayer *pBot = CreatePlayer(BotId, TEAM_GAME, false, -1);
+	if(!pBot)
+		return false;
+
+	pBot->m_IsZombieBot = true;
+	pBot->SetInitialAfk(false);
+	pBot->SetTeeInfos("cammo", true, 5635840, 5635840);
+	pBot->ForceSpawn(Pos);
+	CreatePlayerSpawn(Pos);
+	return true;
+}
+
+void CGameContext::ConZombie(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	vec2 SpawnPos = vec2(200.0f, 200.0f);
+
+	CCharacter *pChr = pSelf->GetPlayerChar(pResult->m_ClientId);
+	if(pChr)
+		SpawnPos = pChr->m_Pos + vec2(0.0f, -24.0f);
+	else
+		pSelf->m_pController->CanSpawn(TEAM_GAME, &SpawnPos, pResult->m_ClientId);
+
+	if(pSelf->SpawnZombieBot(SpawnPos))
+		pSelf->SendChat(-1, TEAM_ALL, "A Zombie has spawned!");
+	else
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "zombie", "No free player slots for zombie bot");
+}
+
+void CGameContext::ConClearZombies(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	for(int i = 0; i < MAX_CLIENTS; i++)
+	{
+		CPlayer *pPl = pSelf->m_apPlayers[i];
+		if(!pPl)
+			continue;
+
+		if(pPl->m_IsZombieBot)
+		{
+			pPl->OnDisconnect();
+			delete pPl;
+			pSelf->m_apPlayers[i] = nullptr;
+		}
+		else if(pPl->m_IsInfected)
+		{
+			pPl->SetInfected(false);
+		}
+	}
+	pSelf->SendChat(-1, TEAM_ALL, "All zombies cleared and players cured!");
 }
