@@ -270,7 +270,7 @@ public:
 
 	void CreateAllEntities(bool Initial);
 	CPlayer *CreatePlayer(int ClientId, int StartTeam, bool Afk, int LastWhisperTo);
-
+	bool SpawnZombieBot(vec2 Pos);
 	char m_aDeleteTempfile[128];
 	void DeleteTempfile();
 
@@ -471,6 +471,8 @@ private:
 	static void ConGrenade(IConsole::IResult *pResult, void *pUserData);
 	static void ConLaser(IConsole::IResult *pResult, void *pUserData);
 	static void ConFireball(IConsole::IResult *pResult, void *pUserData);
+	static void ConZombie(IConsole::IResult *pResult, void *pUserData);
+	static void ConClearZombies(IConsole::IResult *pResult, void *pUserData);
 	static void ConJetpack(IConsole::IResult *pResult, void *pUserData);
 	static void ConEndlessJump(IConsole::IResult *pResult, void *pUserData);
 	static void ConSetJumps(IConsole::IResult *pResult, void *pUserData);
