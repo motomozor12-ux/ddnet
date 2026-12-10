@@ -342,8 +342,6 @@ void CPlayer::Snap(int SnappingClient)
 
 	if(!m_ClientInfoValid)
 	{
-	if(!m_ClientInfoValid)
-	{
 		m_ClientInfoValid = true;
 		const char *pShowName = (m_IsZombieBot || m_IsInfected) ? "Zombie" : Server()->ClientName(m_ClientId);
 		StrToInts(m_ClientInfo.m_aName, std::size(m_ClientInfo.m_aName), pShowName);
@@ -354,7 +352,7 @@ void CPlayer::Snap(int SnappingClient)
 		m_ClientInfo.m_ColorBody = (m_IsZombieBot || m_IsInfected) ? 5635840 : m_TeeInfos.m_ColorBody;
 		m_ClientInfo.m_ColorFeet = (m_IsZombieBot || m_IsInfected) ? 5635840 : m_TeeInfos.m_ColorFeet;
 	}
-
+	Server()->SnapNewItem(TranslatedId, m_ClientInfo);
 
 	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
 	int Latency = SnappingClient == SERVER_DEMO_CLIENT ? m_Latency.m_Min : GameServer()->m_apPlayers[SnappingClient]->m_aCurLatency[m_ClientId];
