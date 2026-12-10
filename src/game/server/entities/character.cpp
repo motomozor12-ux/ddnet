@@ -2810,8 +2810,8 @@ void CCharacter::RunZombieAI()
 	{
 		vec2 ToTarget = pBestTarget->m_Pos - m_Pos;
 		m_ZombieDir = ToTarget.x >= 0.0f ? 1 : -1;
-		BotInput.m_TargetX = clamp((int)ToTarget.x, -400, 400);
-		BotInput.m_TargetY = clamp((int)ToTarget.y, -400, 400);
+		BotInput.m_TargetX = std::clamp((int)ToTarget.x, -400, 400);
+		BotInput.m_TargetY = std::clamp((int)ToTarget.y, -400, 400);
 
 		// Jump if target is higher or wall ahead
 		if(ToTarget.y < -48.0f && m_ZombieJumpTimer == 0)
