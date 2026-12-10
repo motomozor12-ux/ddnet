@@ -5501,8 +5501,8 @@ void CGameContext::OnClientRejoin(int ClientId)
 }
 void CGameContext::ReinitPlayerMap(int ClientId, bool Remove)
 {
-	m_PlayerMapping.Reinit(ClientId, Remove);
 }
+
 
 void CGameContext::ConFireball(IConsole::IResult *pResult, void *pUserData)
 {
