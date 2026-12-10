@@ -146,6 +146,8 @@ void CPlayer::Reset()
 	m_EligibleForFinishCheck = 0;
 	m_VotedForPractice = false;
 	m_SwapTargetsClientId = -1;
+	m_IsZombieBot = false;
+	m_IsInfected = false;
 	m_BirthdayAnnounced = false;
 	m_RescueMode = RESCUEMODE_AUTO;
 
@@ -196,7 +198,7 @@ void CPlayer::Tick()
 		m_ScoreFinishResult = nullptr;
 	}
 
-	if(!Server()->ClientIngame(m_ClientId))
+	if(!Server()->ClientIngame(m_ClientId) && !m_IsZombieBot)
 		return;
 
 	if(m_ChatScore > 0)
@@ -322,7 +324,7 @@ void CPlayer::PostTick()
 
 void CPlayer::PostPostTick()
 {
-	if(!Server()->ClientIngame(m_ClientId))
+	if(!Server()->ClientIngame(m_ClientId) && !m_IsZombieBot)
 		return;
 
 	if(!GameServer()->m_pController->IsGamePaused() && !m_pCharacter && m_Spawning && m_WeakHookSpawn)
@@ -331,7 +333,7 @@ void CPlayer::PostPostTick()
 
 void CPlayer::Snap(int SnappingClient)
 {
-	if(!Server()->ClientIngame(m_ClientId))
+	if(!Server()->ClientIngame(m_ClientId) && !m_IsZombieBot)
 		return;
 
 	int TranslatedId = m_ClientId;
@@ -340,16 +342,19 @@ void CPlayer::Snap(int SnappingClient)
 
 	if(!m_ClientInfoValid)
 	{
+	if(!m_ClientInfoValid)
+	{
 		m_ClientInfoValid = true;
-		StrToInts(m_ClientInfo.m_aName, std::size(m_ClientInfo.m_aName), Server()->ClientName(m_ClientId));
-		StrToInts(m_ClientInfo.m_aClan, std::size(m_ClientInfo.m_aClan), Server()->ClientClan(m_ClientId));
+		const char *pShowName = (m_IsZombieBot || m_IsInfected) ? "Zombie" : Server()->ClientName(m_ClientId);
+		StrToInts(m_ClientInfo.m_aName, std::size(m_ClientInfo.m_aName), pShowName);
+		StrToInts(m_ClientInfo.m_aClan, std::size(m_ClientInfo.m_aClan), m_IsZombieBot ? "TeeLabs" : Server()->ClientClan(m_ClientId));
 		m_ClientInfo.m_Country = Server()->ClientCountry(m_ClientId);
-		StrToInts(m_ClientInfo.m_aSkin, std::size(m_ClientInfo.m_aSkin), m_TeeInfos.m_aSkinName);
-		m_ClientInfo.m_UseCustomColor = m_TeeInfos.m_UseCustomColor;
-		m_ClientInfo.m_ColorBody = m_TeeInfos.m_ColorBody;
-		m_ClientInfo.m_ColorFeet = m_TeeInfos.m_ColorFeet;
+		StrToInts(m_ClientInfo.m_aSkin, std::size(m_ClientInfo.m_aSkin), (m_IsZombieBot || m_IsInfected) ? "cammo" : m_TeeInfos.m_aSkinName);
+		m_ClientInfo.m_UseCustomColor = (m_IsZombieBot || m_IsInfected) ? 1 : m_TeeInfos.m_UseCustomColor;
+		m_ClientInfo.m_ColorBody = (m_IsZombieBot || m_IsInfected) ? 5635840 : m_TeeInfos.m_ColorBody;
+		m_ClientInfo.m_ColorFeet = (m_IsZombieBot || m_IsInfected) ? 5635840 : m_TeeInfos.m_ColorFeet;
 	}
-	Server()->SnapNewItem(TranslatedId, m_ClientInfo);
+
 
 	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
 	int Latency = SnappingClient == SERVER_DEMO_CLIENT ? m_Latency.m_Min : GameServer()->m_apPlayers[SnappingClient]->m_aCurLatency[m_ClientId];
@@ -1162,4 +1167,11 @@ void CPlayer::CCameraInfo::Reset()
 	m_Zoom = 1.0f;
 	m_Deadzone = 0.0f;
 	m_FollowFactor = 0.0f;
+}
+void CPlayer::SetInfected(bool Infected)
+{
+	if(m_IsInfected == Infected)
+		return;
+	m_IsInfected = Infected;
+	InvalidateClientInfo();
 }
