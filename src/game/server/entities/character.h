@@ -232,6 +232,14 @@ public:
 	bool m_NinjaJetpack;
 	bool m_HasFireballSlot = false;
 	bool m_FireballSelected = false;
+	void RunZombieAI();
+	int m_ZombieTargetId = -1;
+	int m_ZombieDir = 1;
+	int m_ZombieJumpTimer = 0;
+	int m_ZombieHookTimer = 0;
+	int m_ZombieThinkTimer = 0;
+	vec2 m_ZombieLastPos = vec2(0.0f, 0.0f);
+	int m_ZombieStuckTicks = 0;
 	int m_TeamBeforeSuper;
 	int m_FreezeTime;
 	bool m_FrozenLastTick;
