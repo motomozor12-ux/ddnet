@@ -5550,7 +5550,8 @@ void CGameContext::ConFireball(IConsole::IResult *pResult, void *pUserData)
 bool CGameContext::SpawnZombieBot(vec2 Pos)
 {
 	int BotId = -1;
-	for(int i = MAX_CLIENTS - 1; i >= 0; i--)
+	for(int i = 0; i < 60; i++)
+
 	{
 		if(!m_apPlayers[i])
 		{
