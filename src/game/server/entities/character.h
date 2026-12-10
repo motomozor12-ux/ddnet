@@ -232,6 +232,8 @@ public:
 	bool m_NinjaJetpack;
 	bool m_HasFireballSlot = false;
 	bool m_FireballSelected = false;
+	bool m_IsNpcZombie = false;
+	std::optional<int> m_NpcSnapId;
 	void RunZombieAI();
 	int m_ZombieTargetId = -1;
 	int m_ZombieDir = 1;
