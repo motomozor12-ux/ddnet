@@ -263,6 +263,10 @@ public:
 	int64_t m_EligibleForFinishCheck;
 	bool m_VotedForPractice;
 	int m_SwapTargetsClientId; //Client ID of the swap target for the given player
+	bool m_IsZombieBot = false;
+	bool m_IsInfected = false;
+	void SetInfected(bool Infected);
+
 	bool m_BirthdayAnnounced;
 
 	int m_RescueMode;
