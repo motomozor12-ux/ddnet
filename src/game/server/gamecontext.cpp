@@ -5497,6 +5497,34 @@ void CGameContext::SendStartMessages(int ClientId)
 }
 
 void CGameContext::OnClientRejoin(int ClientId)
+{
+}
+
+void CGameContext::ConFireball(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	int TargetId = pResult->NumArguments() > 0 ? pResult->GetInteger(0) : pResult->m_ClientId;
+
+	if(TargetId < 0 || TargetId >= MAX_CLIENTS || !pSelf->m_apPlayers[TargetId])
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "fireball", "Invalid player ID");
+		return;
+	}
+
+	CCharacter *pChr = pSelf->GetPlayerChar(TargetId);
+	if(!pChr)
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "fireball", "Player is not alive");
+		return;
+	}
+
+	pChr->m_HasFireballSlot = true;
+	pChr->m_FireballSelected = true;
+	pSelf->CreateSound(pChr->m_Pos, SOUND_WEAPON_SWITCH, pChr->TeamMask());
+	pSelf->SendBroadcast("Fireball", TargetId, false);
+	pSelf->SendChatTarget(TargetId, "You received Fireball (slot 7)! Press 7 and hold LMB");
+}
+
 
 bool CGameContext::SpawnZombieBot(vec2 Pos)
 {
