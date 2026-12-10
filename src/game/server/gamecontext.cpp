@@ -174,6 +174,7 @@ void CGameContext::Clear()
 	CTuningParams Tuning = m_aTuningList[0];
 	CMutes Mutes = m_Mutes;
 	CMutes VoteMutes = m_VoteMutes;
+	std::vector<CBanWord> vBanWords = std::move(m_vBanWords);
 	std::unique_ptr<IMap> pMap;
 	std::swap(pMap, m_pMap);
 
@@ -188,6 +189,7 @@ void CGameContext::Clear()
 	m_aTuningList[0] = Tuning;
 	m_Mutes = Mutes;
 	m_VoteMutes = VoteMutes;
+	m_vBanWords = std::move(vBanWords);
 	std::swap(pMap, m_pMap);
 }
 
@@ -2357,18 +2359,26 @@ void CGameContext::OnSayNetMessage(const CNetMsg_Cl_Say *pMsg, int ClientId, con
 		const char *pWhisper;
 		if((pWhisper = str_startswith_nocase(pMsg->m_pMessage + 1, "w ")))
 		{
+			if(CheckBanWords(ClientId, pWhisper))
+				return;
 			Whisper(pPlayer->GetCid(), const_cast<char *>(pWhisper));
 		}
 		else if((pWhisper = str_startswith_nocase(pMsg->m_pMessage + 1, "whisper ")))
 		{
+			if(CheckBanWords(ClientId, pWhisper))
+				return;
 			Whisper(pPlayer->GetCid(), const_cast<char *>(pWhisper));
 		}
 		else if((pWhisper = str_startswith_nocase(pMsg->m_pMessage + 1, "c ")))
 		{
+			if(CheckBanWords(ClientId, pWhisper))
+				return;
 			Converse(pPlayer->GetCid(), const_cast<char *>(pWhisper));
 		}
 		else if((pWhisper = str_startswith_nocase(pMsg->m_pMessage + 1, "converse ")))
 		{
+			if(CheckBanWords(ClientId, pWhisper))
+				return;
 			Converse(pPlayer->GetCid(), const_cast<char *>(pWhisper));
 		}
 		else
@@ -2395,6 +2405,9 @@ void CGameContext::OnSayNetMessage(const CNetMsg_Cl_Say *pMsg, int ClientId, con
 	}
 	else
 	{
+		if(CheckBanWords(ClientId, pMsg->m_pMessage))
+			return;
+
 		pPlayer->UpdatePlaytime();
 		char aCensoredMessage[256];
 		CensorMessage(aCensoredMessage, pMsg->m_pMessage, sizeof(aCensoredMessage));
@@ -3980,6 +3993,9 @@ void CGameContext::RegisterDDRaceCommands()
 	Console()->Register("fireball", "?i[id]", CFGFLAG_SERVER, ConFireball, this, "Gives Fireball weapon (slot 7) to yourself or player ID");
 	Console()->Register("zombie", "", CFGFLAG_SERVER, ConZombie, this, "Spawns an AI zombie bot at your position");
 	Console()->Register("clearzombies", "", CFGFLAG_SERVER, ConClearZombies, this, "Removes all AI zombies and cures infected players");
+	Console()->Register("banword", "s[word] i[seconds] r[reason]", CFGFLAG_SERVER, ConBanWord, this, "Add a banned word: whoever says it in chat gets muted for the given seconds (use quotes for phrases)");
+	Console()->Register("listword", "", CFGFLAG_SERVER, ConListWord, this, "List all banned words with mute time and reason");
+	Console()->Register("clearword", "r[word]", CFGFLAG_SERVER, ConClearWord, this, "Remove a word from the banned words list");
 	Console()->Register("rifle", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
 	Console()->Register("jetpack", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConJetpack, this, "Gives jetpack to you");
 	Console()->Register("setjumps", "i[jumps]", CFGFLAG_SERVER | CMDFLAG_TEST, ConSetJumps, this, "Gives you as many jumps as you specify");
@@ -5593,4 +5609,116 @@ void CGameContext::ConClearZombies(IConsole::IResult *pResult, void *pUserData)
 			pSelf->m_apPlayers[i]->SetInfected(false);
 	}
 	pSelf->SendChat(-1, TEAM_ALL, "All zombies cleared and players cured!");
+}
+
+bool CGameContext::CheckBanWords(int ClientId, const char *pMessage)
+{
+	if(m_vBanWords.empty() || !pMessage || !pMessage[0])
+		return false;
+
+	const CBanWord *pHit = nullptr;
+	for(const CBanWord &BanWord : m_vBanWords)
+	{
+		if(str_utf8_find_nocase(pMessage, BanWord.m_Word.c_str()) != nullptr)
+		{
+			pHit = &BanWord;
+			break;
+		}
+	}
+	if(pHit == nullptr)
+		return false;
+
+	const NETADDR *pAddr = Server()->ClientAddr(ClientId);
+	// already muted: don't stack/extend the mute, the normal chat flow rejects the message
+	if(m_Mutes.IsMuted(pAddr, false).has_value())
+		return false;
+
+	MuteWithMessage(pAddr, pHit->m_MuteSeconds, pHit->m_Reason.c_str(), Server()->ClientName(ClientId));
+	return true;
+}
+
+static std::string TrimBanWord(const char *pWord)
+{
+	std::string Word(pWord ? pWord : "");
+	while(!Word.empty() && (Word.front() == ' ' || Word.front() == '\t'))
+		Word.erase(Word.begin());
+	while(!Word.empty() && (Word.back() == ' ' || Word.back() == '\t'))
+		Word.pop_back();
+	return Word;
+}
+
+void CGameContext::ConBanWord(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	const std::string Word = TrimBanWord(pResult->GetString(0));
+	const int Seconds = pResult->GetInteger(1);
+	const char *pReason = pResult->GetString(2);
+
+	if(Word.empty())
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "banword", "Word cannot be empty");
+		return;
+	}
+	if(Seconds < 1)
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "banword", "Mute time must be at least 1 second");
+		return;
+	}
+
+	char aBuf[256];
+	for(CBanWord &Existing : pSelf->m_vBanWords)
+	{
+		if(str_comp_nocase(Existing.m_Word.c_str(), Word.c_str()) == 0)
+		{
+			Existing.m_MuteSeconds = Seconds;
+			Existing.m_Reason = pReason;
+			str_format(aBuf, sizeof(aBuf), "Updated banned word '%s': mute %d seconds, reason '%s'", Existing.m_Word.c_str(), Seconds, pReason);
+			pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "banword", aBuf);
+			return;
+		}
+	}
+
+	pSelf->m_vBanWords.push_back({Word, Seconds, pReason});
+	str_format(aBuf, sizeof(aBuf), "Added banned word '%s': mute %d seconds, reason '%s' (total: %d)", Word.c_str(), Seconds, pReason, (int)pSelf->m_vBanWords.size());
+	pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "banword", aBuf);
+}
+
+void CGameContext::ConListWord(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	if(pSelf->m_vBanWords.empty())
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "listword", "Banned words list is empty");
+		return;
+	}
+
+	pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "listword", "=== Banned words ===");
+	for(size_t i = 0; i < pSelf->m_vBanWords.size(); ++i)
+	{
+		const CBanWord &BanWord = pSelf->m_vBanWords[i];
+		char aBuf[512];
+		str_format(aBuf, sizeof(aBuf), "%d. '%s' | mute %d s | %s", (int)(i + 1), BanWord.m_Word.c_str(), BanWord.m_MuteSeconds, BanWord.m_Reason.c_str());
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "listword", aBuf);
+	}
+}
+
+void CGameContext::ConClearWord(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	const std::string Word = TrimBanWord(pResult->GetString(0));
+
+	char aBuf[256];
+	for(auto It = pSelf->m_vBanWords.begin(); It != pSelf->m_vBanWords.end(); ++It)
+	{
+		if(str_comp_nocase(It->m_Word.c_str(), Word.c_str()) == 0)
+		{
+			str_format(aBuf, sizeof(aBuf), "Removed banned word '%s' (left: %d)", It->m_Word.c_str(), (int)pSelf->m_vBanWords.size() - 1);
+			pSelf->m_vBanWords.erase(It);
+			pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "clearword", aBuf);
+			return;
+		}
+	}
+
+	str_format(aBuf, sizeof(aBuf), "Word '%s' is not in the banned words list", Word.c_str());
+	pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "clearword", aBuf);
 }
