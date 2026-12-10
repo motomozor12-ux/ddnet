@@ -57,6 +57,7 @@ CCharacter::CCharacter(CGameWorld *pWorld, CNetObj_PlayerInput LastInput) :
 		Id = Server()->SnapNewId();
 	for(auto &Orb : m_aFireballOrbs)
 		Orb.m_SnapId = Server()->SnapNewId();
+		m_NpcSnapId = Server()->SnapNewId();
 }
 
 CCharacter::~CCharacter()
@@ -67,6 +68,9 @@ CCharacter::~CCharacter()
 	for(auto &Orb : m_aFireballOrbs)
 		if(Orb.m_SnapId)
 			Server()->SnapFreeId(*Orb.m_SnapId);
+		if(m_NpcSnapId)
+			Server()->SnapFreeId(*m_NpcSnapId);
+
 }
 
 void CCharacter::Reset()
@@ -573,13 +577,15 @@ void CCharacter::FireWeapon()
 			pTarget->TakeDamage((vec2(0.f, -1.0f) + Temp) * Strength, g_pData->m_Weapons.m_Hammer.m_pBase->m_Damage,
 				m_pPlayer->GetCid(), m_Core.m_ActiveWeapon);
 			pTarget->Unfreeze();
-					if((m_pPlayer->m_IsZombieBot || m_pPlayer->m_IsInfected) && !pTarget->IsSuper() && !pTarget->GetPlayer()->m_IsZombieBot && !pTarget->GetPlayer()->m_IsInfected)
+			bool AttackerIsZombie = m_IsNpcZombie || (m_pPlayer && (m_pPlayer->m_IsZombieBot || m_pPlayer->m_IsInfected));
+			if(AttackerIsZombie && pTarget->GetPlayer() && !pTarget->IsSuper() && !pTarget->m_IsNpcZombie && !pTarget->GetPlayer()->m_IsInfected)
 			{
 				pTarget->GetPlayer()->SetInfected(true);
 				char aBuf[128];
 				str_format(aBuf, sizeof(aBuf), "'%s' was infected by a zombie!", Server()->ClientName(pTarget->GetPlayer()->GetCid()));
 				GameServer()->SendChat(-1, TEAM_ALL, aBuf);
 			}
+
 
 
 			Antibot()->OnHammerHit(m_pPlayer->GetCid(), pTarget->GetPlayer()->GetCid());
@@ -863,10 +869,11 @@ void CCharacter::PreTick()
 
 void CCharacter::Tick()
 {
-	if(m_pPlayer && m_pPlayer->m_IsZombieBot && m_Alive && !m_Paused)
+	if((m_IsNpcZombie || (m_pPlayer && m_pPlayer->m_IsZombieBot)) && m_Alive && !m_Paused)
 	{
 		RunZombieAI();
 	}
+
 
 	if(g_Config.m_SvNoWeakHook)
 	{
@@ -1401,6 +1408,46 @@ bool CCharacter::IsSnappingCharacterInView(int SnappingClientId)
 
 void CCharacter::Snap(int SnappingClient)
 {
+	if(m_IsNpcZombie && m_NpcSnapId)
+	{
+		int NpcId = *m_NpcSnapId;
+		if(!Server()->IsSixup(SnappingClient))
+		{
+			CNetObj_ClientInfo ClientInfo = {};
+			StrToInts(ClientInfo.m_aName, std::size(ClientInfo.m_aName), "Zombie");
+			StrToInts(ClientInfo.m_aClan, std::size(ClientInfo.m_aClan), "TeeLabs");
+			ClientInfo.m_Country = -1;
+			StrToInts(ClientInfo.m_aSkin, std::size(ClientInfo.m_aSkin), "cammo");
+			ClientInfo.m_UseCustomColor = 1;
+			ClientInfo.m_ColorBody = 5635840;
+			ClientInfo.m_ColorFeet = 5635840;
+			Server()->SnapNewItem(NpcId, ClientInfo);
+
+			CNetObj_PlayerInfo PlayerInfo = {};
+			PlayerInfo.m_Latency = 0;
+			PlayerInfo.m_Score = 0;
+			PlayerInfo.m_Local = 0;
+			PlayerInfo.m_ClientId = NpcId;
+			PlayerInfo.m_Team = TEAM_GAME;
+			Server()->SnapNewItem(NpcId, PlayerInfo);
+
+			CNetObj_Character Character = {};
+			m_Core.Write(&Character);
+			Character.m_Tick = 0;
+			Character.m_Emote = EMOTE_ANGRY;
+			Character.m_HookedPlayer = -1;
+			Character.m_AttackTick = m_AttackTick;
+			Character.m_Direction = m_Input.m_Direction;
+			Character.m_Weapon = WEAPON_HAMMER;
+			Character.m_AmmoCount = 0;
+			Character.m_Health = 10;
+			Character.m_Armor = 0;
+			Character.m_PlayerFlags = 0;
+			Server()->SnapNewItem(NpcId, Character);
+		}
+		return;
+	}
+
 	if(!CanSnapCharacter(SnappingClient))
 	{
 		return;
@@ -2795,7 +2842,7 @@ void CCharacter::RunZombieAI()
 		if(!pPl || pPl->m_IsZombieBot || pPl->m_IsInfected || pPl->GetTeam() == TEAM_SPECTATORS)
 			continue;
 		CCharacter *pChr = pPl->GetCharacter();
-		if(!pChr || !pChr->IsAlive() || pChr->IsPaused() || pChr->IsSuper() || !CanCollide(i))
+		if(!pChr || !pChr->IsAlive() || pChr->IsPaused() || pChr->IsSuper() || pChr->m_IsNpcZombie)
 			continue;
 
 		float d = distance(m_Pos, pChr->m_Pos);
