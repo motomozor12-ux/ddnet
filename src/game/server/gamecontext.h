@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 /*
 	Tick
@@ -111,6 +112,13 @@ private:
 	std::map<NETADDR, CMute> m_Mutes;
 };
 
+struct CBanWord
+{
+	std::string m_Word;
+	int m_MuteSeconds;
+	std::string m_Reason;
+};
+
 class CGameContext : public IGameServer
 {
 	IServer *m_pServer;
@@ -127,6 +135,7 @@ class CGameContext : public IGameServer
 	CNetObjHandler m_NetObjHandler;
 	CTuningParams m_aTuningList[TuneZone::NUM];
 	std::vector<std::string> m_vCensorlist;
+	std::vector<CBanWord> m_vBanWords;
 
 	bool m_TeeHistorianActive;
 	CTeeHistorian m_TeeHistorian;
@@ -323,16 +332,6 @@ public:
 	void SendModeratorAlert(int ToClientId, const char *pMessage);
 	void SendBroadcast(const char *pText, int ClientId, bool IsImportant = true);
 
-	/**
-	 * The 0.7 protocol does not support renaming connected clients (or changing clan/country).
-	 * But the 0.6 protocol does allow that. And the server supports both.
-	 * So when a 0.6 client renames we update the state for 0.7 clients
-	 * by reconnecting the renamed client. This is abstracted away by this method.
-	 * During the reconnect also other properties than name are being resent and potentially
-	 * updated. Those are: name, country, clan, team and skin
-	 *
-	 * @param ClientId This is the id of the client that will be updated. Not the id that will receive the message. The message gets broadcasted to all 0.7 clients.
-	 */
 	void SendRename7(int ClientId);
 	void SendSkinChange7(int ClientId);
 
@@ -359,6 +358,7 @@ public:
 
 	void *PreProcessMsg(int *pMsgId, CUnpacker *pUnpacker, int ClientId);
 	void CensorMessage(char *pCensoredMessage, const char *pMessage, int Size);
+	bool CheckBanWords(int ClientId, const char *pMessage);
 	void OnMessage(int MsgId, CUnpacker *pUnpacker, int ClientId) override;
 	void OnSayNetMessage(const CNetMsg_Cl_Say *pMsg, int ClientId, const CUnpacker *pUnpacker);
 	void OnCallVoteNetMessage(const CNetMsg_Cl_CallVote *pMsg, int ClientId);
@@ -601,6 +601,9 @@ private:
 	static void ConUninvite(IConsole::IResult *pResult, void *pUserData);
 
 	static void ConReloadCensorlist(IConsole::IResult *pResult, void *pUserData);
+	static void ConBanWord(IConsole::IResult *pResult, void *pUserData);
+	static void ConListWord(IConsole::IResult *pResult, void *pUserData);
+	static void ConClearWord(IConsole::IResult *pResult, void *pUserData);
 
 	CCharacter *GetPracticeCharacter(IConsole::IResult *pResult);
 
