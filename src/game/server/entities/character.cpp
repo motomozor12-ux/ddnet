@@ -573,6 +573,14 @@ void CCharacter::FireWeapon()
 			pTarget->TakeDamage((vec2(0.f, -1.0f) + Temp) * Strength, g_pData->m_Weapons.m_Hammer.m_pBase->m_Damage,
 				m_pPlayer->GetCid(), m_Core.m_ActiveWeapon);
 			pTarget->Unfreeze();
+					if((m_pPlayer->m_IsZombieBot || m_pPlayer->m_IsInfected) && !pTarget->IsSuper() && !pTarget->GetPlayer()->m_IsZombieBot && !pTarget->GetPlayer()->m_IsInfected)
+			{
+				pTarget->GetPlayer()->SetInfected(true);
+				char aBuf[128];
+				str_format(aBuf, sizeof(aBuf), "'%s' was infected by a zombie!", Server()->ClientName(pTarget->GetPlayer()->GetCid()));
+				GameServer()->SendChat(-1, TEAM_ALL, aBuf);
+			}
+
 
 			Antibot()->OnHammerHit(m_pPlayer->GetCid(), pTarget->GetPlayer()->GetCid());
 
@@ -855,6 +863,11 @@ void CCharacter::PreTick()
 
 void CCharacter::Tick()
 {
+	if(m_pPlayer && m_pPlayer->m_IsZombieBot && m_Alive && !m_Paused)
+	{
+		RunZombieAI();
+	}
+
 	if(g_Config.m_SvNoWeakHook)
 	{
 		if(m_Paused)
@@ -1157,6 +1170,13 @@ void CCharacter::Die(int Killer, int Weapon, bool SendKillMsg)
 	GameServer()->m_World.m_Core.m_apCharacters[m_pPlayer->GetCid()] = nullptr;
 	Teams()->OnCharacterDeath(GetPlayer()->GetCid(), Weapon);
 	CancelSwapRequests();
+	if(m_pPlayer && m_pPlayer->m_IsInfected && !m_pPlayer->m_IsZombieBot)
+	{
+		vec2 DeathPos = m_Pos;
+		m_pPlayer->SetInfected(false);
+		GameServer()->SpawnZombieBot(DeathPos);
+	}
+
 }
 
 bool CCharacter::TakeDamage(vec2 Force, int Dmg, int From, int Weapon)
@@ -1164,6 +1184,17 @@ bool CCharacter::TakeDamage(vec2 Force, int Dmg, int From, int Weapon)
 	if(Dmg)
 	{
 		SetEmote(EMOTE_PAIN, Server()->Tick() + 500 * Server()->TickSpeed() / 1000);
+	}
+	if(From >= 0 && From < MAX_CLIENTS && From != m_pPlayer->GetCid() && GameServer()->m_apPlayers[From])
+	{
+		CPlayer *pAttacker = GameServer()->m_apPlayers[From];
+		if((pAttacker->m_IsZombieBot || pAttacker->m_IsInfected) && !IsSuper() && !m_pPlayer->m_IsZombieBot && !m_pPlayer->m_IsInfected)
+		{
+			m_pPlayer->SetInfected(true);
+			char aBuf[128];
+			str_format(aBuf, sizeof(aBuf), "'%s' was infected!", Server()->ClientName(m_pPlayer->GetCid()));
+			GameServer()->SendChat(-1, TEAM_ALL, aBuf);
+		}
 	}
 
 	vec2 Temp = m_Core.m_Vel + Force;
@@ -2744,3 +2775,157 @@ void CCharacter::SwapClients(int Client1, int Client2)
 	const int HookedPlayer = m_Core.HookedPlayer();
 	m_Core.SetHookedPlayer(HookedPlayer == Client1 ? Client2 : (HookedPlayer == Client2 ? Client1 : HookedPlayer));
 }
+void CCharacter::RunZombieAI()
+{
+	CNetObj_PlayerInput BotInput = {};
+	BotInput.m_TargetX = m_ZombieDir * 200;
+	BotInput.m_TargetY = -40;
+
+	if(m_ZombieJumpTimer > 0)
+		m_ZombieJumpTimer--;
+	if(m_ZombieHookTimer > 0)
+		m_ZombieHookTimer--;
+
+	// Find closest alive non-infected, non-super human player
+	float BestDist = 1e9f;
+	CCharacter *pBestTarget = nullptr;
+	for(int i = 0; i < MAX_CLIENTS; i++)
+	{
+		CPlayer *pPl = GameServer()->m_apPlayers[i];
+		if(!pPl || pPl->m_IsZombieBot || pPl->m_IsInfected || pPl->GetTeam() == TEAM_SPECTATORS)
+			continue;
+		CCharacter *pChr = pPl->GetCharacter();
+		if(!pChr || !pChr->IsAlive() || pChr->IsPaused() || pChr->IsSuper() || !CanCollide(i))
+			continue;
+
+		float d = distance(m_Pos, pChr->m_Pos);
+		if(d < BestDist)
+		{
+			BestDist = d;
+			pBestTarget = pChr;
+		}
+	}
+
+	if(pBestTarget)
+	{
+		vec2 ToTarget = pBestTarget->m_Pos - m_Pos;
+		m_ZombieDir = ToTarget.x >= 0.0f ? 1 : -1;
+		BotInput.m_TargetX = clamp((int)ToTarget.x, -400, 400);
+		BotInput.m_TargetY = clamp((int)ToTarget.y, -400, 400);
+
+		// Jump if target is higher or wall ahead
+		if(ToTarget.y < -48.0f && m_ZombieJumpTimer == 0)
+		{
+			if(IsGrounded() || (m_Core.m_Vel.y > 0.0f && m_Core.m_JumpedTotal < m_Core.m_Jumps - 1))
+			{
+				BotInput.m_Jump = 1;
+				m_ZombieJumpTimer = 14;
+			}
+		}
+
+		// Hook target if in range and line of sight, or hook ceiling to climb up
+		float HookRange = GetTuning(m_TuneZone)->m_HookLength;
+		if(m_Core.m_HookState == HOOK_GRABBED)
+		{
+			if(m_ZombieHookTimer > 0)
+				BotInput.m_Hook = 1;
+		}
+		else if(m_ZombieHookTimer == 0)
+		{
+			if(BestDist < HookRange * 0.9f && BestDist > 45.0f && !Collision()->IntersectLine(m_Pos, pBestTarget->m_Pos, nullptr, nullptr))
+			{
+				BotInput.m_Hook = 1;
+				m_ZombieHookTimer = 45;
+			}
+			else if(ToTarget.y < -80.0f)
+			{
+				vec2 HookProbe = m_Pos + normalize(vec2((float)m_ZombieDir * 0.6f, -1.0f)) * (HookRange * 0.85f);
+				vec2 HitPos;
+				if(Collision()->IntersectLine(m_Pos, HookProbe, &HitPos, nullptr))
+				{
+					int HitIdx = Collision()->GetPureMapIndex(HitPos);
+					int Tile = Collision()->GetTileIndex(HitIdx);
+					if(Tile != TILE_NOHOOK && Tile != TILE_FREEZE && Tile != TILE_DFREEZE && Tile != TILE_DEATH)
+					{
+						BotInput.m_TargetX = (int)(HitPos.x - m_Pos.x);
+						BotInput.m_TargetY = (int)(HitPos.y - m_Pos.y);
+						BotInput.m_Hook = 1;
+						m_ZombieHookTimer = 40;
+					}
+				}
+			}
+		}
+
+		// Attack with hammer when close
+		if(BestDist < 52.0f)
+		{
+			m_Core.m_ActiveWeapon = WEAPON_HAMMER;
+			if(Server()->Tick() % 4 == 0)
+				BotInput.m_Fire = 1;
+		}
+	}
+	else
+	{
+		// Wander around randomly when no targets
+		if(Server()->Tick() % 150 == 0)
+			m_ZombieDir = (Server()->Tick() / 150) % 2 == 0 ? 1 : -1;
+	}
+
+	// Hazard avoidance: scan ahead and below for freeze / death tiles or walls
+	auto IsHazardAt = [&](vec2 CheckPos) -> bool {
+		if(GameLayerClipped(CheckPos))
+			return true;
+		int Idx = Collision()->GetPureMapIndex(CheckPos);
+		int T1 = Collision()->GetTileIndex(Idx);
+		int T2 = Collision()->GetFrontTileIndex(Idx);
+		int Sw = Collision()->GetSwitchType(Idx);
+		return T1 == TILE_FREEZE || T1 == TILE_DFREEZE || T1 == TILE_DEATH ||
+		       T2 == TILE_FREEZE || T2 == TILE_DFREEZE || T2 == TILE_DEATH ||
+		       Sw == TILE_FREEZE || Sw == TILE_DFREEZE;
+	};
+
+	vec2 AheadLow = m_Pos + vec2(m_ZombieDir * 42.0f, 16.0f);
+	vec2 AheadMid = m_Pos + vec2(m_ZombieDir * 36.0f, -8.0f);
+	vec2 AheadDrop = m_Pos + vec2(m_ZombieDir * 48.0f, 64.0f);
+
+	if(IsHazardAt(AheadLow) || IsHazardAt(AheadMid) || (!IsGrounded() && IsHazardAt(AheadDrop)))
+	{
+		if(m_ZombieJumpTimer == 0 && (IsGrounded() || m_Core.m_JumpedTotal < m_Core.m_Jumps - 1))
+		{
+			BotInput.m_Jump = 1;
+			m_ZombieJumpTimer = 15;
+		}
+		else
+		{
+			m_ZombieDir = -m_ZombieDir;
+		}
+	}
+
+	// Wall & stuck check -> jump / double jump or turn around
+	if(Collision()->CheckPoint(m_Pos + vec2(m_ZombieDir * 24.0f, 0.0f)))
+	{
+		if(m_ZombieJumpTimer == 0 && (IsGrounded() || m_Core.m_JumpedTotal < m_Core.m_Jumps - 1))
+		{
+			BotInput.m_Jump = 1;
+			m_ZombieJumpTimer = 12;
+		}
+	}
+
+	if(distance(m_Pos, m_ZombieLastPos) < 2.0f)
+		m_ZombieStuckTicks++;
+	else
+		m_ZombieStuckTicks = 0;
+	m_ZombieLastPos = m_Pos;
+
+	if(m_ZombieStuckTicks > 35)
+	{
+		m_ZombieDir = -m_ZombieDir;
+		BotInput.m_Jump = 1;
+		m_ZombieStuckTicks = 0;
+	}
+
+	BotInput.m_Direction = m_ZombieDir;
+	OnDirectInput(&BotInput);
+	OnPredictedInput(&BotInput);
+}
+
