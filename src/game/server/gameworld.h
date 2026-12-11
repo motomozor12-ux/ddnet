@@ -28,6 +28,8 @@ public:
 		ENTTYPE_PICKUP,
 		ENTTYPE_FLAG,
 		ENTTYPE_CHARACTER,
+		// ticked after the characters, so webs can slow down / hold characters before they move
+		ENTTYPE_LASERWEB,
 		NUM_ENTTYPES
 	};
 
