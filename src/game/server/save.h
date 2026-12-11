@@ -17,6 +17,16 @@ class CGameWorld;
 class CCharacter;
 class CSaveTeam;
 
+// extra (admin) weapons that come after the ninja in the weapon scroll order:
+// slot 7 = fireball, slot 8 = laser web. They are not part of the vanilla weapons,
+// so they are stored separately and saved together with the rest of the tee.
+enum
+{
+	EXTRAWEAPON_FIREBALL = 0,
+	EXTRAWEAPON_LASERWEB,
+	NUM_EXTRA_WEAPONS
+};
+
 enum
 {
 	RESCUEMODE_AUTO = 0,
@@ -102,6 +112,10 @@ private:
 
 	int m_LastWeapon;
 	int m_QueuedWeapon;
+
+	// extra weapons (fireball, laser web, ...)
+	int m_aExtraGot[NUM_EXTRA_WEAPONS];
+	int m_ActiveExtra;
 
 	int m_EndlessJump;
 	int m_Jetpack;
