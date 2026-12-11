@@ -471,6 +471,7 @@ private:
 	static void ConGrenade(IConsole::IResult *pResult, void *pUserData);
 	static void ConLaser(IConsole::IResult *pResult, void *pUserData);
 	static void ConFireball(IConsole::IResult *pResult, void *pUserData);
+	static void ConLaserWeb(IConsole::IResult *pResult, void *pUserData);
 	static void ConZombie(IConsole::IResult *pResult, void *pUserData);
 	static void ConClearZombies(IConsole::IResult *pResult, void *pUserData);
 	static void ConJetpack(IConsole::IResult *pResult, void *pUserData);
