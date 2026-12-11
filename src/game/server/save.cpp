@@ -58,6 +58,10 @@ void CSaveTee::Save(CCharacter *pChr, bool AddPenalty)
 	m_LastWeapon = pChr->m_LastWeapon;
 	m_QueuedWeapon = pChr->m_QueuedWeapon;
 
+	for(int i = 0; i < NUM_EXTRA_WEAPONS; i++)
+		m_aExtraGot[i] = pChr->m_aExtraGot[i] ? 1 : 0;
+	m_ActiveExtra = pChr->m_ActiveExtra;
+
 	m_EndlessJump = pChr->m_Core.m_EndlessJump;
 	m_Jetpack = pChr->m_Core.m_Jetpack;
 	m_NinjaJetpack = pChr->m_NinjaJetpack;
@@ -177,6 +181,11 @@ bool CSaveTee::Load(CCharacter *pChr, std::optional<int> Team)
 	pChr->m_LastWeapon = m_LastWeapon;
 	pChr->m_QueuedWeapon = m_QueuedWeapon;
 
+	for(int i = 0; i < NUM_EXTRA_WEAPONS; i++)
+		pChr->m_aExtraGot[i] = m_aExtraGot[i] != 0;
+	// the ninja replaces every other weapon, so no extra weapon can be selected while it is active
+	pChr->m_ActiveExtra = m_aWeapons[WEAPON_NINJA].m_Got ? -1 : m_ActiveExtra;
+
 	pChr->m_Core.m_EndlessJump = m_EndlessJump;
 	pChr->m_Core.m_Jetpack = m_Jetpack;
 	pChr->m_NinjaJetpack = m_NinjaJetpack;
@@ -281,6 +290,8 @@ bool CSaveTee::Load(CCharacter *pChr, std::optional<int> Team)
 
 char *CSaveTee::GetString(const CSaveTeam *pTeam)
 {
+	static_assert(NUM_EXTRA_WEAPONS == 2, "update the savegame format when adding extra weapons");
+
 	int HookedPlayer = -1;
 	if(m_HookedPlayer != -1)
 	{
@@ -328,7 +339,8 @@ char *CSaveTee::GetString(const CSaveTeam *pTeam)
 		"%d\t" // m_ReloadTimer
 		"%d\t" // m_TeeStarted
 		"%d\t" //m_LiveFreeze
-		"%f\t%f\t%d\t%d\t%d", // m_Ninja
+		"%f\t%f\t%d\t%d\t%d\t" // m_Ninja
+		"%d\t%d\t%d", // extra weapons: got fireball, got laser web, active extra weapon
 		m_aName, m_Alive, m_Paused, m_NeededFaketuning, m_TeeFinished, m_IsSolo,
 		// weapons
 		m_aWeapons[0].m_AmmoRegenStart, m_aWeapons[0].m_Ammo, m_aWeapons[0].m_Ammocost, m_aWeapons[0].m_Got,
@@ -362,7 +374,8 @@ char *CSaveTee::GetString(const CSaveTeam *pTeam)
 		m_ReloadTimer,
 		m_TeeStarted,
 		m_LiveFrozen,
-		m_Ninja.m_ActivationDir.x, m_Ninja.m_ActivationDir.y, m_Ninja.m_ActivationTick, m_Ninja.m_CurrentMoveTime, m_Ninja.m_OldVelAmount);
+		m_Ninja.m_ActivationDir.x, m_Ninja.m_ActivationDir.y, m_Ninja.m_ActivationTick, m_Ninja.m_CurrentMoveTime, m_Ninja.m_OldVelAmount,
+		m_aExtraGot[EXTRAWEAPON_FIREBALL], m_aExtraGot[EXTRAWEAPON_LASERWEB], m_ActiveExtra);
 	return m_aString;
 }
 
@@ -403,7 +416,8 @@ bool CSaveTee::FromString(const char *pString, int MembersCount)
 		"%d\t" // m_ReloadTimer
 		"%d\t" // m_TeeStarted
 		"%d\t" // m_LiveFreeze
-		"%f\t%f\t%d\t%d\t%d", // m_Ninja
+		"%f\t%f\t%d\t%d\t%d\t" // m_Ninja
+		"%d\t%d\t%d", // extra weapons: got fireball, got laser web, active extra weapon
 		m_aName, &m_Alive, &m_Paused, &m_NeededFaketuning, &m_TeeFinished, &m_IsSolo,
 		// weapons
 		&m_aWeapons[0].m_AmmoRegenStart, &m_aWeapons[0].m_Ammo, &m_aWeapons[0].m_Ammocost, &m_aWeapons[0].m_Got,
@@ -437,7 +451,8 @@ bool CSaveTee::FromString(const char *pString, int MembersCount)
 		&m_ReloadTimer,
 		&m_TeeStarted,
 		&m_LiveFrozen,
-		&m_Ninja.m_ActivationDir.x, &m_Ninja.m_ActivationDir.y, &m_Ninja.m_ActivationTick, &m_Ninja.m_CurrentMoveTime, &m_Ninja.m_OldVelAmount);
+		&m_Ninja.m_ActivationDir.x, &m_Ninja.m_ActivationDir.y, &m_Ninja.m_ActivationTick, &m_Ninja.m_CurrentMoveTime, &m_Ninja.m_OldVelAmount,
+		&m_aExtraGot[EXTRAWEAPON_FIREBALL], &m_aExtraGot[EXTRAWEAPON_LASERWEB], &m_ActiveExtra);
 	switch(Num) // Don't forget to update this when you save / load more / less.
 	{
 	case 96:
@@ -481,6 +496,12 @@ bool CSaveTee::FromString(const char *pString, int MembersCount)
 		m_Ninja.m_OldVelAmount = 0;
 		[[fallthrough]];
 	case 115:
+		// savegames from before the extra weapons existed
+		for(int &ExtraGot : m_aExtraGot)
+			ExtraGot = 0;
+		m_ActiveExtra = -1;
+		[[fallthrough]];
+	case 118:
 		break;
 	default:
 		log_error("load", "savegame: failed to load tee-string, loaded %d vars", Num);
@@ -501,6 +522,20 @@ bool CSaveTee::FromString(const char *pString, int MembersCount)
 	if(m_ActiveWeapon < 0 || m_ActiveWeapon >= NUM_WEAPONS)
 	{
 		log_error("load", "savegame: tee has an invalid active weapon: %d", m_ActiveWeapon);
+		return false;
+	}
+	for(int i = 0; i < NUM_EXTRA_WEAPONS; i++)
+	{
+		if(m_aExtraGot[i] != 0 && m_aExtraGot[i] != 1)
+		{
+			log_error("load", "savegame: tee has an invalid extra weapon %d state: %d", i, m_aExtraGot[i]);
+			return false;
+		}
+	}
+	// -1 is valid, it means that no extra weapon is selected
+	if(m_ActiveExtra < -1 || m_ActiveExtra >= NUM_EXTRA_WEAPONS || (m_ActiveExtra != -1 && !m_aExtraGot[m_ActiveExtra]))
+	{
+		log_error("load", "savegame: tee has an invalid active extra weapon: %d", m_ActiveExtra);
 		return false;
 	}
 	if(m_TuneZone < 0 || m_TuneZone >= TuneZone::NUM)
