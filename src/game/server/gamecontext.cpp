@@ -1588,7 +1588,8 @@ void CGameContext::OnClientPrepareInput(int ClientId, void *pInput)
 	pPlayerInput->m_TargetX = std::clamp(pPlayerInput->m_TargetX, -MaxTarget, MaxTarget);
 	pPlayerInput->m_TargetY = std::clamp(pPlayerInput->m_TargetY, -MaxTarget, MaxTarget);
 
-	if(pPlayerInput->m_WantedWeapon < 0 || pPlayerInput->m_WantedWeapon > NUM_WEAPONS)
+	// the extra weapon slots (7, 8, ...) come after the vanilla weapons, so they have to be allowed here too
+	if(pPlayerInput->m_WantedWeapon < 0 || pPlayerInput->m_WantedWeapon > NUM_WEAPONS + NUM_EXTRA_WEAPONS)
 		pPlayerInput->m_WantedWeapon = 0;
 }
 
@@ -3991,6 +3992,7 @@ void CGameContext::RegisterDDRaceCommands()
 	Console()->Register("grenade", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConGrenade, this, "Gives a grenade launcher to you");
 	Console()->Register("laser", "", CFGFLAG_SERVER | CMDFLAG_TEST, ConLaser, this, "Gives a laser to you");
 	Console()->Register("fireball", "?i[id]", CFGFLAG_SERVER, ConFireball, this, "Gives Fireball weapon (slot 7) to yourself or player ID");
+	Console()->Register("laserweb", "?i[id]", CFGFLAG_SERVER, ConLaserWeb, this, "Gives Laser Web weapon (slot 8) to yourself or player ID");
 	Console()->Register("zombie", "", CFGFLAG_SERVER, ConZombie, this, "Spawns an AI zombie bot at your position");
 	Console()->Register("clearzombies", "", CFGFLAG_SERVER, ConClearZombies, this, "Removes all AI zombies and cures infected players");
 	Console()->Register("banword", "s[word] i[seconds] r[reason]", CFGFLAG_SERVER, ConBanWord, this, "Add a banned word: whoever says it in chat gets muted for the given seconds (use quotes for phrases)");
@@ -5538,11 +5540,31 @@ void CGameContext::ConFireball(IConsole::IResult *pResult, void *pUserData)
 		return;
 	}
 
-	pChr->m_HasFireballSlot = true;
-	pChr->m_FireballSelected = true;
-	pSelf->CreateSound(pChr->m_Pos, SOUND_WEAPON_SWITCH, pChr->TeamMask());
-	pSelf->SendBroadcast("Fireball", TargetId, false);
-	pSelf->SendChatTarget(TargetId, "You received Fireball (slot 7)! Press 7 and hold LMB");
+	// selects the weapon, which also plays the switch sound and shows the weapon name
+	pChr->GiveExtraWeapon(EXTRAWEAPON_FIREBALL);
+	pSelf->SendChatTarget(TargetId, "You received Fireball (slot 7)! Scroll past the ninja or press 7, then hold LMB");
+}
+
+void CGameContext::ConLaserWeb(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pSelf = (CGameContext *)pUserData;
+	int TargetId = pResult->NumArguments() > 0 ? pResult->GetInteger(0) : pResult->m_ClientId;
+
+	if(TargetId < 0 || TargetId >= MAX_CLIENTS || !pSelf->m_apPlayers[TargetId])
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "laserweb", "Invalid player ID");
+		return;
+	}
+
+	CCharacter *pChr = pSelf->GetPlayerChar(TargetId);
+	if(!pChr)
+	{
+		pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "laserweb", "Player is not alive");
+		return;
+	}
+
+	pChr->GiveExtraWeapon(EXTRAWEAPON_LASERWEB);
+	pSelf->SendChatTarget(TargetId, "You received Laser Web (slot 8)! Scroll past the ninja or press 8, then shoot two points");
 }
 
 
