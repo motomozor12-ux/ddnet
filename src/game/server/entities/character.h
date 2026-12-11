@@ -1,335 +1,3078 @@
 /* (c) Magnus Auvinen. See licence.txt in the root of the distribution for more information. */
 /* If you are missing that file, acquire a complete release at teeworlds.com.                */
-#ifndef GAME_SERVER_ENTITIES_CHARACTER_H
-#define GAME_SERVER_ENTITIES_CHARACTER_H
+#include "character.h"
 
-#include <game/race_state.h>
-#include <game/server/entity.h>
-#include <game/server/save.h>
+#include "laser.h"
+#include "pickup.h"
+#include "projectile.h"
 
-#include <bitset>
+#include <antibot/antibot_data.h>
 
-class CPlayer;
-class CGameTeams;
-class CGameWorld;
-class IAntibot;
-struct CAntibotCharacterData;
+#include <base/log.h>
+#include <base/time.h>
 
-enum
+#include <engine/antibot.h>
+#include <engine/shared/config.h>
+
+#include <generated/protocol.h>
+#include <generated/server_data.h>
+
+#include <game/mapitems.h>
+#include <game/server/gamecontext.h>
+#include <game/server/gamecontroller.h>
+#include <game/server/player.h>
+#include <game/server/score.h>
+#include <game/server/teams.h>
+#include <game/team_state.h>
+
+#include <limits>
+
+MACRO_ALLOC_POOL_ID_IMPL(CCharacter, MAX_CLIENTS)
+
+// Character, "physical" player's part
+CCharacter::CCharacter(CGameWorld *pWorld, CNetObj_PlayerInput LastInput) :
+	CEntity(pWorld, CGameWorld::ENTTYPE_CHARACTER, false, vec2(0, 0), CCharacterCore::PhysicalSize())
 {
-	FAKETUNE_FREEZE = 1 << 0,
-	FAKETUNE_SOLO = 1 << 1,
-	FAKETUNE_NOJUMP = 1 << 2,
-	FAKETUNE_NOCOLL = 1 << 3,
-	FAKETUNE_NOHOOK = 1 << 4,
-	FAKETUNE_JETPACK = 1 << 5,
-	FAKETUNE_NOHAMMER = 1 << 6,
-};
+	m_Health = 0;
+	m_Armor = 0;
+	m_TriggeredEvents7 = 0;
+	m_StrongWeakId = 0;
 
-class CCharacter : public CEntity
+	m_Input = LastInput;
+	// never initialize both to zero
+	m_Input.m_TargetX = 0;
+	m_Input.m_TargetY = -1;
+
+	m_LatestPrevPrevInput = m_LatestPrevInput = m_LatestInput = m_PrevInput = m_SavedInput = m_Input;
+
+	m_TimeCpBroadcastEndTick = 0;
+	m_LastTimeCp = -1;
+	m_LastTimeCpBroadcasted = -1;
+	for(float &CurrentTimeCp : m_aCurrentTimeCp)
+	{
+		CurrentTimeCp = 0.0f;
+	}
+
+	for(auto &Id : m_aUntranslatedId)
+		Id = Server()->SnapNewId();
+	for(auto &Orb : m_aFireballOrbs)
+		Orb.m_SnapId = Server()->SnapNewId();
+		m_NpcSnapId = Server()->SnapNewId();
+}
+
+CCharacter::~CCharacter()
 {
-	MACRO_ALLOC_POOL_ID()
+	for(auto Id : m_aUntranslatedId)
+		if(Id)
+			Server()->SnapFreeId(*Id);
+	for(auto &Orb : m_aFireballOrbs)
+		if(Orb.m_SnapId)
+			Server()->SnapFreeId(*Orb.m_SnapId);
+		if(m_NpcSnapId)
+			Server()->SnapFreeId(*m_NpcSnapId);
 
-	// need to use core
-	friend class CSaveTee;
-	friend class CSaveHotReloadTee;
+}
 
-public:
-	CCharacter(CGameWorld *pWorld, CNetObj_PlayerInput LastInput);
-	~CCharacter() override;
+void CCharacter::Reset()
+{
+	StopRecording();
+	Destroy();
+}
 
-	void Reset() override;
-	void Destroy() override;
-	void PreTick();
-	void Tick() override;
-	void TickDeferred() override;
-	void TickPaused() override;
-	void Snap(int SnappingClient) override;
-	void SwapClients(int Client1, int Client2) override;
+bool CCharacter::Spawn(CPlayer *pPlayer, vec2 Pos)
+{
+	m_EmoteStop = -1;
+	m_LastAction = -1;
+	m_LastWeapon = WEAPON_HAMMER;
+	m_QueuedWeapon = -1;
+	m_LastRefillJumps = false;
+	m_LastPenalty = false;
+	m_LastBonus = false;
 
-	void PostGlobalSnap();
+	m_TeleGunTeleport = false;
+	m_IsBlueTeleGunTeleport = false;
 
-	bool CanSnapCharacter(int SnappingClient);
-	bool IsSnappingCharacterInView(int SnappingClientId);
+	m_pPlayer = pPlayer;
+	m_Pos = Pos;
 
-	bool IsGrounded();
+	mem_zero(&m_LatestPrevPrevInput, sizeof(m_LatestPrevPrevInput));
+	m_LatestPrevPrevInput.m_TargetY = -1;
+	m_NumInputs = 0;
+	m_SpawnTick = Server()->Tick();
+	m_WeaponChangeTick = Server()->Tick();
+	Antibot()->OnSpawn(m_pPlayer->GetCid());
 
-	void SetWeapon(int W);
-	void SetJetpack(bool Active);
-	void SetEndlessJump(bool Active);
-	void SetJumps(int Jumps);
-	void SetSolo(bool Solo);
-	void SetSuper(bool Super);
-	void SetInvincible(bool Invincible);
-	void SetCollisionDisabled(bool CollisionDisabled);
-	void SetHookHitDisabled(bool HookHitDisabled);
-	void SetLiveFrozen(bool Active);
-	void SetDeepFrozen(bool Active);
-	void HandleWeaponSwitch();
-	void DoWeaponSwitch();
+	m_Core.Reset();
+	m_Core.Init(&GameServer()->m_World.m_Core, Collision());
+	m_Core.m_ActiveWeapon = WEAPON_GUN;
+	m_Core.m_Pos = m_Pos;
+	m_Core.m_Id = m_pPlayer->GetCid();
+	int TuneZone = Collision()->IsTune(Collision()->GetMapIndex(Pos));
+	m_Core.m_Tuning = TuningList()[TuneZone];
+	GameServer()->m_World.m_Core.m_apCharacters[m_pPlayer->GetCid()] = &m_Core;
 
-	void HandleWeapons();
-	void HandleNinja();
-	void HandleJetpack();
+	m_ReckoningTick = 0;
+	m_SendCore = CCharacterCore();
+	m_ReckoningCore = CCharacterCore();
 
-	void OnPredictedInput(const CNetObj_PlayerInput *pNewInput);
-	void OnDirectInput(const CNetObj_PlayerInput *pNewInput);
-	void ReleaseHook();
-	void ResetHook();
-	void ResetInput();
-	void FireWeapon();
+	GameServer()->m_World.InsertEntity(this);
+	m_Alive = true;
 
-	void Die(int Killer, int Weapon, bool SendKillMsg = true);
-	bool TakeDamage(vec2 Force, int Dmg, int From, int Weapon);
-	void SendDeathMessageIfNotInLockedTeam(int Killer, int Weapon, int ModeSpecial);
-	void CancelSwapRequests();
+	GameServer()->m_pController->OnCharacterSpawn(this);
 
-	bool Spawn(class CPlayer *pPlayer, vec2 Pos);
-	bool Remove();
+	DDRaceInit();
 
-	bool IncreaseHealth(int Amount);
-	bool IncreaseArmor(int Amount);
+	m_TuneZone = TuneZone;
+	m_TuneZoneOld = -1; // no zone leave msg on spawn
+	m_NeededFaketuning = 0; // reset fake tunings on respawn and send the client
+	SendZoneMsgs(); // we want a entermessage also on spawn
+	GameServer()->SendTuningParams(m_pPlayer->GetCid(), m_TuneZone);
 
-	void GiveWeapon(int Weapon, bool Remove = false);
-	void GiveNinja();
-	void RemoveNinja();
-	void SetEndlessHook(bool Enable);
+	TrySetRescue(RESCUEMODE_MANUAL);
+	Server()->StartRecord(m_pPlayer->GetCid());
 
-	void SetEmote(int Emote, int Tick);
-	int DetermineEyeEmote();
+	int Team = GameServer()->m_aTeamMapping[m_pPlayer->GetCid()];
 
-	bool Rescue();
-
-	int NeededFaketuning() const { return m_NeededFaketuning; }
-	bool IsAlive() const { return m_Alive; }
-	bool IsPaused() const { return m_Paused; }
-	CPlayer *GetPlayer() { return m_pPlayer; }
-	const CPlayer *GetPlayer() const { return m_pPlayer; }
-	CClientMask TeamMask();
-
-	void SetPosition(const vec2 &Position);
-	void Move(vec2 RelPos);
-
-	void ResetVelocity();
-	void SetVelocity(vec2 NewVelocity);
-	void SetRawVelocity(vec2 NewVelocity);
-	void AddVelocity(vec2 Addition);
-	void ApplyMoveRestrictions();
-
-private:
-	// player controlling this character
-	class CPlayer *m_pPlayer;
-
-	bool m_Alive;
-	bool m_Paused;
-	int m_PausedTick;
-	int m_NeededFaketuning;
-
-	// weapon info
-	std::bitset<MAX_CLIENTS> m_NinjaHitClients;
-
-	int m_LastWeapon;
-	int m_QueuedWeapon;
-
-	int m_ReloadTimer;
-	int m_AttackTick;
-
-	int m_MoveRestrictions;
-
-	int m_DamageTaken;
-
-	int m_EmoteType;
-	int m_EmoteStop;
-
-	// last tick that the player took any action ie some input
-	int m_LastAction;
-
-	// these are non-heldback inputs
-	CNetObj_PlayerInput m_LatestPrevPrevInput;
-	CNetObj_PlayerInput m_LatestPrevInput;
-	CNetObj_PlayerInput m_LatestInput;
-
-	// input
-	CNetObj_PlayerInput m_PrevInput;
-	CNetObj_PlayerInput m_Input;
-	CNetObj_PlayerInput m_SavedInput;
-	int m_NumInputs;
-
-	int m_DamageTakenTick;
-
-	int m_Health;
-	int m_Armor;
-	int m_TriggeredEvents7;
-
-	// the player core for the physics
-	CCharacterCore m_Core;
-	CGameTeams *m_pTeams = nullptr;
-
-	// info for dead reckoning
-	int m_ReckoningTick; // tick that we are performing dead reckoning From
-	CCharacterCore m_SendCore; // core that we should send
-	CCharacterCore m_ReckoningCore; // the dead reckoning core
-
-	// DDRace
-
-	void SnapCharacter(int SnappingClient, int MapId);
-	static bool IsSwitchActiveCb(unsigned char Number, void *pUser);
-	void SetTimeCheckpoint(int TimeCheckpoint);
-	void HandleTiles(int Index);
-	float m_Time;
-	int m_LastBroadcast;
-	void DDRaceInit();
-	void HandleSkippableTiles(int Index);
-	void ForceSetRescue(int RescueMode);
-	void DDRaceTick();
-	void DDRacePostCoreTick();
-	void HandleBroadcast();
-	void HandleTuneLayer();
-	void SendZoneMsgs();
-	IAntibot *Antibot();
-
-	bool m_aSetSavePos[NUM_RESCUEMODES];
-	CSaveTee m_aRescueTee[NUM_RESCUEMODES];
-
-	enum EUntranslatedMap
+	if(Team != -1)
 	{
-		ID_HOOK,
-		ID_WEAPON,
-		NUM_IDS
-	};
-	std::optional<int> m_aUntranslatedId[EUntranslatedMap::NUM_IDS];
-	struct SFireballOrb
+		GameServer()->m_pController->Teams().SetForceCharacterTeam(m_pPlayer->GetCid(), Team);
+		GameServer()->m_aTeamMapping[m_pPlayer->GetCid()] = -1;
+
+		if(GameServer()->m_apSavedTeams[Team])
+		{
+			GameServer()->m_apSavedTeams[Team]->Load(GameServer(), Team, true, true);
+			delete GameServer()->m_apSavedTeams[Team];
+			GameServer()->m_apSavedTeams[Team] = nullptr;
+		}
+
+		if(GameServer()->m_apSavedTees[m_pPlayer->GetCid()])
+		{
+			GameServer()->m_apSavedTees[m_pPlayer->GetCid()]->Load(m_pPlayer->GetCharacter(), Team);
+			delete GameServer()->m_apSavedTees[m_pPlayer->GetCid()];
+			GameServer()->m_apSavedTees[m_pPlayer->GetCid()] = nullptr;
+		}
+	}
+
+	return true;
+}
+
+void CCharacter::Destroy()
+{
+	GameServer()->m_World.m_Core.m_apCharacters[m_pPlayer->GetCid()] = nullptr;
+	m_Alive = false;
+	SetSolo(false);
+}
+
+void CCharacter::SetWeapon(int W)
+{
+	// switching to a normal weapon always leaves an extra weapon slot (fireball, laser web)
+	if(W == m_Core.m_ActiveWeapon && m_ActiveExtra == -1)
+		return;
+	DeselectExtra();
+
+	if(W != m_Core.m_ActiveWeapon)
+		m_LastWeapon = m_Core.m_ActiveWeapon;
+	m_QueuedWeapon = -1;
+	m_Core.m_ActiveWeapon = W;
+	GameServer()->CreateSound(m_Pos, SOUND_WEAPON_SWITCH, TeamMask());
+
+	if(m_Core.m_ActiveWeapon < 0 || m_Core.m_ActiveWeapon >= NUM_WEAPONS)
+		m_Core.m_ActiveWeapon = 0;
+}
+
+void CCharacter::SetJetpack(bool Active)
+{
+	m_Core.m_Jetpack = Active;
+}
+
+void CCharacter::SetEndlessJump(bool Active)
+{
+	m_Core.m_EndlessJump = Active;
+}
+
+void CCharacter::SetJumps(int Jumps)
+{
+	m_Core.m_Jumps = Jumps;
+}
+
+void CCharacter::SetSolo(bool Solo)
+{
+	m_Core.m_Solo = Solo;
+	Teams()->m_Core.SetSolo(m_pPlayer->GetCid(), Solo);
+}
+
+void CCharacter::SetSuper(bool Super)
+{
+	// Disable invincible mode before activating super mode. Both modes active at the same time wouldn't necessarily break anything but it's not useful.
+	if(Super)
+		SetInvincible(false);
+
+	bool WasSuper = m_Core.m_Super;
+	m_Core.m_Super = Super;
+	if(Super && !WasSuper)
 	{
-		bool m_Active = false;
-		vec2 m_Offset = vec2(0.0f, 0.0f);
-		vec2 m_Pos = vec2(0.0f, 0.0f);
-		std::optional<int> m_SnapId;
+		m_TeamBeforeSuper = Team();
+		char aError[512];
+		if(!Teams()->SetCharacterTeam(GetPlayer()->GetCid(), TEAM_SUPER, aError, sizeof(aError)))
+			log_error("character", "failed to set super: %s", aError);
+		m_DDRaceState = ERaceState::CHEATED;
+	}
+	else if(!Super && WasSuper)
+	{
+		Teams()->SetForceCharacterTeam(GetPlayer()->GetCid(), m_TeamBeforeSuper);
+	}
+}
+
+void CCharacter::SetInvincible(bool Invincible)
+{
+	// Disable super mode before activating invincible mode. Both modes active at the same time wouldn't necessarily break anything but it's not useful.
+	if(Invincible)
+		SetSuper(false);
+
+	m_Core.m_Invincible = Invincible;
+	if(Invincible)
+		Unfreeze();
+
+	SetEndlessJump(Invincible);
+}
+
+void CCharacter::SetCollisionDisabled(bool CollisionDisabled)
+{
+	m_Core.m_CollisionDisabled = CollisionDisabled;
+}
+
+void CCharacter::SetHookHitDisabled(bool HookHitDisabled)
+{
+	m_Core.m_HookHitDisabled = HookHitDisabled;
+}
+
+void CCharacter::SetLiveFrozen(bool Active)
+{
+	m_Core.m_LiveFrozen = Active;
+}
+
+void CCharacter::SetDeepFrozen(bool Active)
+{
+	m_Core.m_DeepFrozen = Active;
+}
+
+bool CCharacter::IsGrounded()
+{
+	if(Collision()->IsOnGround(m_Pos, GetProximityRadius()))
+		return true;
+
+	int MoveRestrictionsBelow = Collision()->GetMoveRestrictions(m_Pos + vec2(0, GetProximityRadius() / 2 + 4), 0.0f);
+	return (MoveRestrictionsBelow & CANTMOVE_DOWN) != 0;
+}
+
+void CCharacter::HandleJetpack()
+{
+	if(m_Core.m_ActiveWeapon < 0)
+		return;
+
+	vec2 Direction = normalize(vec2(m_LatestInput.m_TargetX, m_LatestInput.m_TargetY));
+
+	bool FullAuto = false;
+	if(m_Core.m_ActiveWeapon == WEAPON_GRENADE || m_Core.m_ActiveWeapon == WEAPON_SHOTGUN || m_Core.m_ActiveWeapon == WEAPON_LASER)
+		FullAuto = true;
+	if(m_Core.m_Jetpack && m_Core.m_ActiveWeapon == WEAPON_GUN)
+		FullAuto = true;
+
+	// check if we gonna fire
+	bool WillFire = false;
+	if(CountInput(m_LatestPrevInput.m_Fire, m_LatestInput.m_Fire).m_Presses)
+		WillFire = true;
+
+	if(FullAuto && (m_LatestInput.m_Fire & 1) && m_Core.m_aWeapons[m_Core.m_ActiveWeapon].m_Ammo)
+		WillFire = true;
+
+	if(!WillFire)
+		return;
+
+	// check for ammo
+	if(!m_Core.m_aWeapons[m_Core.m_ActiveWeapon].m_Ammo || m_FreezeTime)
+	{
+		return;
+	}
+
+	switch(m_Core.m_ActiveWeapon)
+	{
+	case WEAPON_GUN:
+	{
+		if(m_Core.m_Jetpack)
+		{
+			float Strength = GetTuning(m_TuneZone)->m_JetpackStrength;
+			TakeDamage(Direction * -1.0f * (Strength / 100.0f / 6.11f), 0, m_pPlayer->GetCid(), m_Core.m_ActiveWeapon);
+		}
+	}
+	}
+}
+
+void CCharacter::HandleNinja()
+{
+	if(m_Core.m_ActiveWeapon != WEAPON_NINJA)
+		return;
+
+	if((Server()->Tick() - m_Core.m_Ninja.m_ActivationTick) > (g_pData->m_Weapons.m_Ninja.m_Duration * Server()->TickSpeed() / 1000))
+	{
+		// time's up, return
+		RemoveNinja();
+		return;
+	}
+
+	int NinjaTime = m_Core.m_Ninja.m_ActivationTick + (g_pData->m_Weapons.m_Ninja.m_Duration * Server()->TickSpeed() / 1000) - Server()->Tick();
+
+	if(NinjaTime % Server()->TickSpeed() == 0 && NinjaTime / Server()->TickSpeed() <= 5)
+	{
+		GameServer()->CreateDamageInd(m_Pos, 0, NinjaTime / Server()->TickSpeed(), TeamMask() & GameServer()->ClientsMaskExcludeClientVersionAndHigher(VERSION_DDNET_NEW_HUD));
+	}
+
+	GameServer()->m_pController->SetArmorProgress(this, NinjaTime);
+
+	// force ninja Weapon
+	SetWeapon(WEAPON_NINJA);
+
+	m_Core.m_Ninja.m_CurrentMoveTime--;
+
+	if(m_Core.m_Ninja.m_CurrentMoveTime == 0)
+	{
+		// reset velocity
+		m_Core.m_Vel = m_Core.m_Ninja.m_ActivationDir * m_Core.m_Ninja.m_OldVelAmount;
+	}
+
+	if(m_Core.m_Ninja.m_CurrentMoveTime > 0)
+	{
+		// Set velocity
+		m_Core.m_Vel = m_Core.m_Ninja.m_ActivationDir * g_pData->m_Weapons.m_Ninja.m_Velocity;
+		vec2 OldPos = m_Pos;
+		vec2 GroundElasticity = vec2(
+			GetTuning(m_TuneZone)->m_GroundElasticityX,
+			GetTuning(m_TuneZone)->m_GroundElasticityY);
+
+		Collision()->MoveBox(&m_Core.m_Pos, &m_Core.m_Vel, vec2(GetProximityRadius(), GetProximityRadius()), GroundElasticity);
+
+		// reset velocity so the client doesn't predict stuff
+		ResetVelocity();
+
+		// check if we Hit anything along the way
+		{
+			CEntity *apEnts[MAX_CLIENTS];
+			float Radius = GetProximityRadius() * 2.0f;
+			int Num = GameServer()->m_World.FindEntities(OldPos, Radius, apEnts, MAX_CLIENTS, CGameWorld::ENTTYPE_CHARACTER);
+
+			// check that we're not in solo part
+			if(Teams()->m_Core.GetSolo(m_pPlayer->GetCid()))
+				return;
+
+			for(int i = 0; i < Num; ++i)
+			{
+				auto *pChr = static_cast<CCharacter *>(apEnts[i]);
+				if(pChr == this)
+					continue;
+
+				// Don't hit players in other teams
+				if(Team() != pChr->Team())
+					continue;
+
+				const int ClientId = pChr->m_pPlayer->GetCid();
+
+				// Don't hit players in solo parts
+				if(Teams()->m_Core.GetSolo(ClientId))
+					continue;
+
+				// Make sure we haven't hit this object during this ninja activation before.
+				if(m_NinjaHitClients.test(ClientId))
+					continue;
+
+				// check so we are sufficiently close
+				if(distance(pChr->m_Pos, m_Pos) > Radius)
+					continue;
+
+				// Hit a player, give them damage and stuffs...
+				GameServer()->CreateSound(pChr->m_Pos, SOUND_NINJA_HIT, TeamMask());
+				// set their velocity to fast upward (for now)
+				m_NinjaHitClients.set(ClientId);
+
+				pChr->TakeDamage(vec2(0, -10.0f), g_pData->m_Weapons.m_Ninja.m_pBase->m_Damage, m_pPlayer->GetCid(), WEAPON_NINJA);
+			}
+		}
+
+		return;
+	}
+}
+
+void CCharacter::DoWeaponSwitch()
+{
+	// make sure we can switch
+	if(m_ReloadTimer != 0 || m_QueuedWeapon == -1)
+		return;
+	if(m_Core.m_aWeapons[WEAPON_NINJA].m_Got || !m_Core.m_aWeapons[m_QueuedWeapon].m_Got)
+		return;
+
+	// switch Weapon
+	SetWeapon(m_QueuedWeapon);
+}
+
+static const char *ExtraWeaponName(int Extra)
+{
+	switch(Extra)
+	{
+	case EXTRAWEAPON_FIREBALL:
+		return "Fireball";
+	case EXTRAWEAPON_LASERWEB:
+		return "Laser Web";
+	}
+	return "";
+}
+
+bool CCharacter::HasExtraWeapon(int Extra) const
+{
+	return Extra >= 0 && Extra < NUM_EXTRA_WEAPONS && m_aExtraGot[Extra];
+}
+
+void CCharacter::GiveExtraWeapon(int Extra, bool Select)
+{
+	if(Extra < 0 || Extra >= NUM_EXTRA_WEAPONS)
+		return;
+	m_aExtraGot[Extra] = true;
+	// the ninja blocks every other weapon while it is active
+	if(Select && !m_Core.m_aWeapons[WEAPON_NINJA].m_Got)
+		SelectExtra(Extra);
+}
+
+void CCharacter::RemoveExtraWeapon(int Extra)
+{
+	if(Extra < 0 || Extra >= NUM_EXTRA_WEAPONS)
+		return;
+	m_aExtraGot[Extra] = false;
+	if(m_ActiveExtra == Extra)
+		DeselectExtra();
+}
+
+// The weapon slots are: 0-4 normal weapons, 5 ninja, 6 fireball (key 7), 7 laser web (key 8)
+int CCharacter::CurrentSlot() const
+{
+	return m_ActiveExtra != -1 ? NUM_WEAPONS + m_ActiveExtra : m_Core.m_ActiveWeapon;
+}
+
+bool CCharacter::SlotGot(int Slot) const
+{
+	if(Slot < 0 || Slot >= NUM_WEAPON_SLOTS)
+		return false;
+	if(Slot < NUM_WEAPONS)
+		return m_Core.m_aWeapons[Slot].m_Got;
+	return m_aExtraGot[Slot - NUM_WEAPONS] && !m_Core.m_aWeapons[WEAPON_NINJA].m_Got;
+}
+
+void CCharacter::SelectExtra(int Extra)
+{
+	if(Extra < 0 || Extra >= NUM_EXTRA_WEAPONS || !m_aExtraGot[Extra] || m_ActiveExtra == Extra)
+		return;
+	m_ActiveExtra = Extra;
+	m_QueuedWeapon = -1;
+	GameServer()->CreateSound(m_Pos, SOUND_WEAPON_SWITCH, TeamMask());
+	GameServer()->SendBroadcast(ExtraWeaponName(Extra), m_pPlayer->GetCid(), false);
+}
+
+void CCharacter::DeselectExtra()
+{
+	// the fireball orbs are cleaned up in Tick() once the fireball is not selected anymore
+	m_ActiveExtra = -1;
+}
+
+void CCharacter::HandleWeaponSwitch()
+{
+	int WantedWeapon = CurrentSlot();
+	if(m_QueuedWeapon != -1)
+		WantedWeapon = m_QueuedWeapon;
+
+	bool Anything = false;
+	for(int i = 0; i < NUM_WEAPON_SLOTS; ++i)
+		if(i != WEAPON_NINJA && SlotGot(i))
+			Anything = true;
+	if(!Anything)
+		return;
+	// select Weapon
+	int Next = CountInput(m_LatestPrevInput.m_NextWeapon, m_LatestInput.m_NextWeapon).m_Presses;
+	int Prev = CountInput(m_LatestPrevInput.m_PrevWeapon, m_LatestInput.m_PrevWeapon).m_Presses;
+
+	if(Next < 128) // make sure we only try sane stuff
+	{
+		while(Next) // Next Weapon selection
+		{
+			WantedWeapon = (WantedWeapon + 1) % NUM_WEAPON_SLOTS;
+			if(SlotGot(WantedWeapon))
+				Next--;
+		}
+	}
+
+	if(Prev < 128) // make sure we only try sane stuff
+	{
+		while(Prev) // Prev Weapon selection
+		{
+			WantedWeapon = (WantedWeapon - 1) < 0 ? NUM_WEAPON_SLOTS - 1 : WantedWeapon - 1;
+			if(SlotGot(WantedWeapon))
+				Prev--;
+		}
+	}
+
+	// Direct Weapon selection
+	if(m_LatestInput.m_WantedWeapon)
+		WantedWeapon = m_Input.m_WantedWeapon - 1;
+
+	// check for insane values
+	if(WantedWeapon >= 0 && WantedWeapon < NUM_WEAPON_SLOTS && WantedWeapon != CurrentSlot() && SlotGot(WantedWeapon))
+	{
+		if(WantedWeapon >= NUM_WEAPONS)
+		{
+			// extra weapons are switched to instantly
+			SelectExtra(WantedWeapon - NUM_WEAPONS);
+		}
+		else if(m_ActiveExtra != -1 && WantedWeapon == m_Core.m_ActiveWeapon)
+		{
+			// back from an extra weapon to the normal weapon that is still active underneath
+			DeselectExtra();
+			m_QueuedWeapon = -1;
+			GameServer()->CreateSound(m_Pos, SOUND_WEAPON_SWITCH, TeamMask());
+		}
+		else
+		{
+			m_QueuedWeapon = WantedWeapon;
+		}
+	}
+
+	DoWeaponSwitch();
+}
+
+void CCharacter::FireLaserWeb()
+{
+	if(m_ReloadTimer != 0)
+		return;
+	if(m_FreezeTime || m_Core.m_DeepFrozen || m_Core.m_LiveFrozen)
+		return;
+	// semi automatic: one web point per click
+	if(!CountInput(m_LatestPrevInput.m_Fire, m_LatestInput.m_Fire).m_Presses)
+		return;
+
+	vec2 Direction = normalize(vec2(m_LatestInput.m_TargetX, m_LatestInput.m_TargetY));
+	vec2 StartPos = m_Pos + Direction * GetProximityRadius() * 0.75f;
+
+	CLaserWeb::Shoot(this, StartPos, Direction);
+
+	m_AttackTick = Server()->Tick();
+	m_ReloadTimer = 250 * Server()->TickSpeed() / 1000;
+}
+
+void CCharacter::FireWeapon()
+{
+	// extra weapons have their own firing logic, the fireball is handled in Tick()
+	if(m_ActiveExtra != -1)
+	{
+		if(m_ActiveExtra == EXTRAWEAPON_LASERWEB)
+			FireLaserWeb();
+		return;
+	}
+
+	if(m_ReloadTimer != 0)
+	{
+		if(m_LatestInput.m_Fire & 1)
+		{
+			Antibot()->OnHammerFireReloading(m_pPlayer->GetCid());
+		}
+		return;
+	}
+
+	DoWeaponSwitch();
+	vec2 MouseTarget = vec2(m_LatestInput.m_TargetX, m_LatestInput.m_TargetY);
+	vec2 Direction = normalize(MouseTarget);
+
+	bool FullAuto = false;
+	if(m_Core.m_ActiveWeapon == WEAPON_GRENADE || m_Core.m_ActiveWeapon == WEAPON_SHOTGUN || m_Core.m_ActiveWeapon == WEAPON_LASER)
+		FullAuto = true;
+	if(m_Core.m_Jetpack && m_Core.m_ActiveWeapon == WEAPON_GUN)
+		FullAuto = true;
+	// allow firing directly after coming out of freeze or being unfrozen
+	// by something
+	if(m_FrozenLastTick)
+		FullAuto = true;
+
+	// don't fire hammer when player is deep and sv_deepfly is disabled
+	if(!g_Config.m_SvDeepfly && m_Core.m_ActiveWeapon == WEAPON_HAMMER && m_Core.m_DeepFrozen)
+		return;
+
+	// check if we gonna fire
+	bool WillFire = false;
+	if(CountInput(m_LatestPrevInput.m_Fire, m_LatestInput.m_Fire).m_Presses)
+		WillFire = true;
+
+	if(FullAuto && (m_LatestInput.m_Fire & 1) && m_Core.m_ActiveWeapon >= 0 && m_Core.m_aWeapons[m_Core.m_ActiveWeapon].m_Ammo)
+		WillFire = true;
+
+	if(!WillFire)
+		return;
+
+	if(m_FreezeTime)
+	{
+		// Timer stuff to avoid shrieking orchestra caused by unfreeze-plasma
+		if(m_PainSoundTimer <= 0 && !(m_LatestPrevInput.m_Fire & 1))
+		{
+			m_PainSoundTimer = 1 * Server()->TickSpeed();
+			GameServer()->CreateSound(m_Pos, SOUND_PLAYER_PAIN_LONG, TeamMask()); // NOLINT(clang-analyzer-unix.Malloc)
+		}
+		return;
+	}
+
+	// check for ammo
+	if(m_Core.m_ActiveWeapon < 0 || !m_Core.m_aWeapons[m_Core.m_ActiveWeapon].m_Ammo)
+		return;
+
+	vec2 ProjStartPos = m_Pos + Direction * GetProximityRadius() * 0.75f;
+
+	switch(m_Core.m_ActiveWeapon)
+	{
+	case WEAPON_HAMMER:
+	{
+		GameServer()->CreateSound(m_Pos, SOUND_HAMMER_FIRE, TeamMask()); // NOLINT(clang-analyzer-unix.Malloc)
+
+		Antibot()->OnHammerFire(m_pPlayer->GetCid());
+
+		if(m_Core.m_HammerHitDisabled)
+			break;
+
+		CEntity *apEnts[MAX_CLIENTS];
+		int Hits = 0;
+		int Num = GameServer()->m_World.FindEntities(ProjStartPos, GetProximityRadius() * 0.5f, apEnts,
+			MAX_CLIENTS, CGameWorld::ENTTYPE_CHARACTER);
+
+		for(int i = 0; i < Num; ++i)
+		{
+			auto *pTarget = static_cast<CCharacter *>(apEnts[i]);
+
+			if((pTarget == this || (pTarget->IsAlive() && !CanCollide(pTarget->GetPlayer()->GetCid()))))
+				continue;
+
+			// set their velocity to fast upward (for now)
+			if(length(pTarget->m_Pos - ProjStartPos) > 0.0f)
+				GameServer()->CreateHammerHit(pTarget->m_Pos - normalize(pTarget->m_Pos - ProjStartPos) * GetProximityRadius() * 0.5f, TeamMask());
+			else
+				GameServer()->CreateHammerHit(ProjStartPos, TeamMask());
+
+			vec2 Dir;
+			if(length(pTarget->m_Pos - m_Pos) > 0.0f)
+				Dir = normalize(pTarget->m_Pos - m_Pos);
+			else
+				Dir = vec2(0.f, -1.f);
+
+			float Strength = GetTuning(m_TuneZone)->m_HammerStrength;
+
+			vec2 Temp = pTarget->m_Core.m_Vel + normalize(Dir + vec2(0.f, -1.1f)) * 10.0f;
+			Temp = ClampVel(pTarget->m_MoveRestrictions, Temp);
+			Temp -= pTarget->m_Core.m_Vel;
+			pTarget->TakeDamage((vec2(0.f, -1.0f) + Temp) * Strength, g_pData->m_Weapons.m_Hammer.m_pBase->m_Damage,
+				m_pPlayer->GetCid(), m_Core.m_ActiveWeapon);
+			pTarget->Unfreeze();
+			bool AttackerIsZombie = m_IsNpcZombie || (m_pPlayer && (m_pPlayer->m_IsZombieBot || m_pPlayer->m_IsInfected));
+			if(AttackerIsZombie && pTarget->GetPlayer() && !pTarget->IsSuper() && !pTarget->m_IsNpcZombie && !pTarget->GetPlayer()->m_IsInfected)
+			{
+				pTarget->GetPlayer()->SetInfected(true);
+				char aBuf[128];
+				str_format(aBuf, sizeof(aBuf), "'%s' was infected by a zombie!", Server()->ClientName(pTarget->GetPlayer()->GetCid()));
+				GameServer()->SendChat(-1, TEAM_ALL, aBuf);
+			}
+
+
+
+			Antibot()->OnHammerHit(m_pPlayer->GetCid(), pTarget->GetPlayer()->GetCid());
+
+			Hits++;
+		}
+
+		// if we Hit anything, we have to wait for the reload
+		if(Hits)
+		{
+			float FireDelay = GetTuning(m_TuneZone)->m_HammerHitFireDelay;
+			m_ReloadTimer = FireDelay * Server()->TickSpeed() / 1000;
+		}
+	}
+	break;
+
+	case WEAPON_GUN:
+	{
+		if(!m_Core.m_Jetpack || !m_pPlayer->m_NinjaJetpack || m_Core.m_HasTelegunGun)
+		{
+			int Lifetime = (int)(Server()->TickSpeed() * GetTuning(m_TuneZone)->m_GunLifetime);
+
+			new CProjectile(
+				GameWorld(),
+				WEAPON_GUN, //Type
+				m_pPlayer->GetCid(), //Owner
+				ProjStartPos, //Pos
+				Direction, //Dir
+				Lifetime, //Span
+				false, //Freeze
+				false, //Explosive
+				-1, //SoundImpact
+				MouseTarget //InitDir
+			);
+
+			GameServer()->CreateSound(m_Pos, SOUND_GUN_FIRE, TeamMask()); // NOLINT(clang-analyzer-unix.Malloc)
+		}
+	}
+	break;
+
+	case WEAPON_SHOTGUN:
+	{
+		float LaserReach = GetTuning(m_TuneZone)->m_LaserReach;
+
+		new CLaser(&GameServer()->m_World, m_Pos, Direction, LaserReach, m_pPlayer->GetCid(), WEAPON_SHOTGUN);
+		GameServer()->CreateSound(m_Pos, SOUND_SHOTGUN_FIRE, TeamMask()); // NOLINT(clang-analyzer-unix.Malloc)
+	}
+	break;
+
+	case WEAPON_GRENADE:
+	{
+		int Lifetime = (int)(Server()->TickSpeed() * GetTuning(m_TuneZone)->m_GrenadeLifetime);
+
+		new CProjectile(
+			GameWorld(),
+			WEAPON_GRENADE, //Type
+			m_pPlayer->GetCid(), //Owner
+			ProjStartPos, //Pos
+			Direction, //Dir
+			Lifetime, //Span
+			false, //Freeze
+			true, //Explosive
+			SOUND_GRENADE_EXPLODE, //SoundImpact
+			MouseTarget // MouseTarget
+		);
+
+		GameServer()->CreateSound(m_Pos, SOUND_GRENADE_FIRE, TeamMask()); // NOLINT(clang-analyzer-unix.Malloc)
+	}
+	break;
+
+	case WEAPON_LASER:
+	{
+		float LaserReach = GetTuning(m_TuneZone)->m_LaserReach;
+
+		new CLaser(GameWorld(), m_Pos, Direction, LaserReach, m_pPlayer->GetCid(), WEAPON_LASER);
+		GameServer()->CreateSound(m_Pos, SOUND_LASER_FIRE, TeamMask()); // NOLINT(clang-analyzer-unix.Malloc)
+	}
+	break;
+
+	case WEAPON_NINJA:
+	{
+		// Reset hit objects for this ninja activation.
+		m_NinjaHitClients.reset();
+
+		m_Core.m_Ninja.m_ActivationDir = Direction;
+		m_Core.m_Ninja.m_CurrentMoveTime = g_pData->m_Weapons.m_Ninja.m_Movetime * Server()->TickSpeed() / 1000;
+
+		// clamp to prevent massive MoveBox calculation lag with SG bug
+		m_Core.m_Ninja.m_OldVelAmount = std::clamp(length(m_Core.m_Vel), 0.0f, 6000.0f);
+
+		GameServer()->CreateSound(m_Pos, SOUND_NINJA_FIRE, TeamMask()); // NOLINT(clang-analyzer-unix.Malloc)
+	}
+	break;
+	}
+
+	m_AttackTick = Server()->Tick();
+
+	// -1 is no weapon, handled here so pain sound still plays when firing in freeze
+	if(!m_ReloadTimer && m_Core.m_ActiveWeapon != -1)
+	{
+		m_ReloadTimer = GetTuning(m_TuneZone)->GetWeaponFireDelay(m_Core.m_ActiveWeapon) * Server()->TickSpeed();
+	}
+}
+
+void CCharacter::HandleWeapons()
+{
+	//ninja
+	HandleNinja();
+	HandleJetpack();
+
+	if(m_PainSoundTimer > 0)
+		m_PainSoundTimer--;
+
+	// check reload timer
+	if(m_ReloadTimer)
+	{
+		m_ReloadTimer--;
+		return;
+	}
+
+	// fire Weapon, if wanted
+	FireWeapon();
+}
+
+void CCharacter::GiveNinja()
+{
+	// the ninja replaces every other weapon, including the extra ones
+	DeselectExtra();
+	m_Core.m_Ninja.m_ActivationTick = Server()->Tick();
+	m_Core.m_aWeapons[WEAPON_NINJA].m_Got = true;
+	m_Core.m_aWeapons[WEAPON_NINJA].m_Ammo = -1;
+	if(m_Core.m_ActiveWeapon != WEAPON_NINJA)
+		m_LastWeapon = m_Core.m_ActiveWeapon;
+	m_Core.m_ActiveWeapon = WEAPON_NINJA;
+
+	// not used on ddrace
+	// GameServer()->CreateSound(m_Pos, SOUND_PICKUP_NINJA, TeamMask());
+}
+
+void CCharacter::RemoveNinja()
+{
+	m_Core.m_Ninja.m_ActivationDir = vec2(0, 0);
+	m_Core.m_Ninja.m_ActivationTick = 0;
+	m_Core.m_Ninja.m_CurrentMoveTime = 0;
+	m_Core.m_Ninja.m_OldVelAmount = 0;
+	m_Core.m_aWeapons[WEAPON_NINJA].m_Got = false;
+	m_Core.m_aWeapons[WEAPON_NINJA].m_Ammo = 0;
+	m_Core.m_ActiveWeapon = m_LastWeapon;
+
+	SetWeapon(m_Core.m_ActiveWeapon);
+}
+
+void CCharacter::SetEmote(int Emote, int Tick)
+{
+	m_EmoteType = Emote;
+	m_EmoteStop = Tick;
+}
+
+int CCharacter::DetermineEyeEmote()
+{
+	const bool IsFrozen = m_Core.m_DeepFrozen || m_FreezeTime > 0 || m_Core.m_LiveFrozen;
+	const bool HasNinjajetpack = m_pPlayer->m_NinjaJetpack && m_Core.m_Jetpack && m_Core.m_ActiveWeapon == WEAPON_GUN;
+
+	if(GetPlayer()->IsAfk() || GetPlayer()->IsPaused())
+		return (m_Core.m_DeepFrozen || m_FreezeTime > 0) ? EMOTE_NORMAL : EMOTE_BLINK;
+	if(m_EmoteType != EMOTE_NORMAL) // user manually set an eye emote using /emote
+		return m_EmoteType;
+	if(IsFrozen)
+		return (m_Core.m_DeepFrozen || m_Core.m_LiveFrozen) ? EMOTE_PAIN : EMOTE_BLINK;
+	if(HasNinjajetpack && !m_Core.m_DeepFrozen && m_FreezeTime == 0 && !m_Core.m_HasTelegunGun)
+		return EMOTE_HAPPY;
+	if(5 * Server()->TickSpeed() - ((Server()->Tick() - m_LastAction) % (5 * Server()->TickSpeed())) < 5)
+		return EMOTE_BLINK;
+	return EMOTE_NORMAL;
+}
+
+void CCharacter::OnPredictedInput(const CNetObj_PlayerInput *pNewInput)
+{
+	// check for changes
+	if(mem_comp(&m_SavedInput, pNewInput, sizeof(CNetObj_PlayerInput)) != 0)
+		m_LastAction = Server()->Tick();
+
+	const int PrevTargetX = m_Input.m_TargetX;
+	const int PrevTargetY = m_Input.m_TargetY;
+
+	// copy new input
+	mem_copy(&m_Input, pNewInput, sizeof(m_Input));
+
+	// reset target due to spectator mode input not being in aim space
+	if(pNewInput->m_PlayerFlags & PLAYERFLAG_SPEC_CAM)
+	{
+		m_Input.m_TargetX = PrevTargetX;
+		m_Input.m_TargetY = PrevTargetY;
+	}
+
+	// it is not allowed to aim in the center
+	if(m_Input.m_TargetX == 0 && m_Input.m_TargetY == 0)
+		m_Input.m_TargetY = -1;
+
+	mem_copy(&m_SavedInput, &m_Input, sizeof(m_SavedInput));
+}
+
+void CCharacter::OnDirectInput(const CNetObj_PlayerInput *pNewInput)
+{
+	mem_copy(&m_LatestPrevInput, &m_LatestInput, sizeof(m_LatestInput));
+	mem_copy(&m_LatestInput, pNewInput, sizeof(m_LatestInput));
+	m_NumInputs++;
+
+	// reset target due to spectator mode input not being in aim space
+	if(pNewInput->m_PlayerFlags & PLAYERFLAG_SPEC_CAM)
+	{
+		m_LatestInput.m_TargetX = m_LatestPrevInput.m_TargetX;
+		m_LatestInput.m_TargetY = m_LatestPrevInput.m_TargetY;
+	}
+
+	// it is not allowed to aim in the center
+	if(m_LatestInput.m_TargetX == 0 && m_LatestInput.m_TargetY == 0)
+		m_LatestInput.m_TargetY = -1;
+
+	Antibot()->OnDirectInput(m_pPlayer->GetCid());
+
+	if(m_NumInputs > 1 && m_pPlayer->GetTeam() != TEAM_SPECTATORS)
+	{
+		HandleWeaponSwitch();
+		FireWeapon();
+	}
+
+	mem_copy(&m_LatestPrevPrevInput, &m_LatestPrevInput, sizeof(m_LatestInput));
+	mem_copy(&m_LatestPrevInput, &m_LatestInput, sizeof(m_LatestInput));
+}
+
+void CCharacter::ReleaseHook()
+{
+	m_Core.SetHookedPlayer(-1);
+	m_Core.m_HookState = HOOK_RETRACTED;
+	m_Core.m_TriggeredEvents |= COREEVENT_HOOK_RETRACT;
+}
+
+void CCharacter::ResetHook()
+{
+	ReleaseHook();
+	m_Core.m_HookPos = m_Core.m_Pos;
+}
+
+void CCharacter::ResetInput()
+{
+	m_Input.m_Direction = 0;
+	// simulate releasing the fire button
+	if((m_Input.m_Fire & 1) != 0)
+		m_Input.m_Fire++;
+	m_Input.m_Fire &= INPUT_STATE_MASK;
+	m_Input.m_Jump = 0;
+	m_LatestPrevInput = m_LatestInput = m_Input;
+}
+
+void CCharacter::PreTick()
+{
+	if(m_StartTime > Server()->Tick())
+	{
+		// Prevent the player from getting a negative time
+		// The main reason why this can happen is because of time penalty tiles
+		// However, other reasons are hereby also excluded
+		GameServer()->SendChatTarget(m_pPlayer->GetCid(), "You died of old age");
+		Die(m_pPlayer->GetCid(), WEAPON_WORLD);
+	}
+
+	if(m_Paused)
+		return;
+
+	// set emote
+	if(m_EmoteStop < Server()->Tick())
+	{
+		SetEmote(m_pPlayer->GetDefaultEmote(), -1);
+	}
+
+	DDRaceTick();
+
+	Antibot()->OnCharacterTick(m_pPlayer->GetCid());
+
+	m_Core.m_Input = m_Input;
+	m_Core.Tick(true, !g_Config.m_SvNoWeakHook);
+}
+
+void CCharacter::Tick()
+{
+	if((m_IsNpcZombie || (m_pPlayer && m_pPlayer->m_IsZombieBot)) && m_Alive && !m_Paused)
+	{
+		RunZombieAI();
+	}
+
+
+	if(g_Config.m_SvNoWeakHook)
+	{
+		if(m_Paused)
+			return;
+
+		m_Core.TickDeferred();
+	}
+	else
+	{
+		PreTick();
+	}
+
+	if(!m_PrevInput.m_Hook && m_Input.m_Hook && !(m_Core.m_TriggeredEvents & COREEVENT_HOOK_ATTACH_PLAYER))
+	{
+		Antibot()->OnHookAttach(m_pPlayer->GetCid(), false);
+	}
+	if(m_ActiveExtra == EXTRAWEAPON_FIREBALL && !m_FreezeTime && !m_Core.m_DeepFrozen)
+	{
+		bool HoldingFire = (m_LatestInput.m_Fire & 1) != 0;
+		vec2 AimPos = m_Pos + vec2(m_LatestInput.m_TargetX, m_LatestInput.m_TargetY);
+
+		if(HoldingFire && !m_FireballHeld)
+		{
+			m_FireballActive = true;
+			int Idx = 0;
+			m_aFireballOrbs[Idx].m_Active = true;
+			m_aFireballOrbs[Idx].m_Offset = vec2(0.0f, 0.0f);
+			m_aFireballOrbs[Idx].m_Pos = AimPos;
+			Idx++;
+
+			const int aCounts[4] = {8, 14, 20, 26};
+			const float aRadii[4] = {26.0f, 52.0f, 78.0f, 104.0f};
+			for(int Layer = 0; Layer < 4; Layer++)
+			{
+				for(int k = 0; k < aCounts[Layer] && Idx < NUM_FIREBALL_ORBS; k++, Idx++)
+				{
+					float Angle = (2.0f * pi * k) / aCounts[Layer];
+					vec2 Offset(std::cos(Angle) * aRadii[Layer], std::sin(Angle) * aRadii[Layer]);
+					m_aFireballOrbs[Idx].m_Active = true;
+					m_aFireballOrbs[Idx].m_Offset = Offset;
+					m_aFireballOrbs[Idx].m_Pos = AimPos + Offset;
+				}
+			}
+		}
+		else if(!HoldingFire && m_FireballHeld)
+		{
+			m_FireballActive = false;
+			for(auto &Orb : m_aFireballOrbs)
+				Orb.m_Active = false;
+		}
+		m_FireballHeld = HoldingFire;
+
+		if(m_FireballActive)
+		{
+			bool AnyLeft = false;
+			for(auto &Orb : m_aFireballOrbs)
+			{
+				if(!Orb.m_Active)
+					continue;
+
+				Orb.m_Pos = AimPos + Orb.m_Offset;
+
+				bool HitTile = Collision()->CheckPoint(Orb.m_Pos);
+				CCharacter *pHitChar = GameServer()->m_World.IntersectCharacter(Orb.m_Pos, Orb.m_Pos, 14.0f, Orb.m_Pos, this);
+				if(pHitChar && !CanCollide(pHitChar->GetPlayer()->GetCid()))
+					pHitChar = nullptr;
+
+				if(HitTile || pHitChar)
+				{
+					GameServer()->CreateExplosion(Orb.m_Pos, m_pPlayer->GetCid(), WEAPON_GRENADE, false, Team(), TeamMask());
+					GameServer()->CreateSound(Orb.m_Pos, SOUND_GRENADE_EXPLODE, TeamMask());
+					Orb.m_Active = false;
+				}
+				else
+				{
+					AnyLeft = true;
+				}
+			}
+			if(!AnyLeft)
+				m_FireballActive = false;
+		}
+	}
+	else if(m_FireballActive || m_FireballHeld)
+	{
+		m_FireballActive = false;
+		m_FireballHeld = false;
+		for(auto &Orb : m_aFireballOrbs)
+			Orb.m_Active = false;
+	}
+
+	// handle Weapons
+	HandleWeapons();
+
+	DDRacePostCoreTick();
+
+	if(m_Core.m_TriggeredEvents & COREEVENT_HOOK_ATTACH_PLAYER)
+	{
+		const int HookedPlayer = m_Core.HookedPlayer();
+		if(HookedPlayer != -1 && GameServer()->m_apPlayers[HookedPlayer]->GetTeam() != TEAM_SPECTATORS)
+		{
+			Antibot()->OnHookAttach(m_pPlayer->GetCid(), true);
+		}
+	}
+
+	// Previnput
+	m_PrevInput = m_Input;
+
+	m_PrevPos = m_Core.m_Pos;
+}
+
+void CCharacter::TickDeferred()
+{
+	// advance the dummy
+	{
+		CWorldCore TempWorld;
+		m_ReckoningCore.Init(&TempWorld, Collision(), &Teams()->m_Core);
+		m_ReckoningCore.m_Id = m_pPlayer->GetCid();
+		m_ReckoningCore.m_Tuning = CTuningParams();
+		m_ReckoningCore.Tick(false);
+		m_ReckoningCore.Move();
+		m_ReckoningCore.Quantize();
+	}
+
+	//lastsentcore
+	vec2 StartPos = m_Core.m_Pos;
+	vec2 StartVel = m_Core.m_Vel;
+	bool StuckBefore = Collision()->TestBox(m_Core.m_Pos, CCharacterCore::PhysicalSizeVec2());
+
+	m_Core.m_Id = m_pPlayer->GetCid();
+	m_Core.Move();
+	bool StuckAfterMove = Collision()->TestBox(m_Core.m_Pos, CCharacterCore::PhysicalSizeVec2());
+	m_Core.Quantize();
+	bool StuckAfterQuant = Collision()->TestBox(m_Core.m_Pos, CCharacterCore::PhysicalSizeVec2());
+	m_Pos = m_Core.m_Pos;
+
+	if(!StuckBefore && (StuckAfterMove || StuckAfterQuant))
+	{
+		// Hackish solution to get rid of strict-aliasing warning
+		union
+		{
+			float f;
+			unsigned u;
+		} StartPosX, StartPosY, StartVelX, StartVelY;
+
+		StartPosX.f = StartPos.x;
+		StartPosY.f = StartPos.y;
+		StartVelX.f = StartVel.x;
+		StartVelY.f = StartVel.y;
+
+		char aBuf[256];
+		str_format(aBuf, sizeof(aBuf), "STUCK!!! %d %d %d %f %f %f %f %x %x %x %x",
+			StuckBefore,
+			StuckAfterMove,
+			StuckAfterQuant,
+			StartPos.x, StartPos.y,
+			StartVel.x, StartVel.y,
+			StartPosX.u, StartPosY.u,
+			StartVelX.u, StartVelY.u);
+		GameServer()->Console()->Print(IConsole::OUTPUT_LEVEL_DEBUG, "game", aBuf);
+	}
+
+	{
+		int Events = m_Core.m_TriggeredEvents;
+		int CID = m_pPlayer->GetCid();
+
+		const int SoundEvents = COREEVENT_GROUND_JUMP | COREEVENT_HOOK_ATTACH_PLAYER |
+					COREEVENT_HOOK_ATTACH_GROUND | COREEVENT_HOOK_HIT_NOHOOK;
+		if(Events & SoundEvents)
+		{
+			// Some sounds are triggered client-side for the acting player (or for all players on Sixup)
+			// so we need to avoid duplicating them
+			CClientMask TeamMaskExceptSelfAndSixup = Teams()->TeamMask(Team(), CID, CID, CGameContext::FLAG_SIX);
+			// Some are triggered client-side but only on Sixup
+			CClientMask TeamMaskExceptSixup = Teams()->TeamMask(Team(), -1, CID, CGameContext::FLAG_SIX);
+
+			if(Events & COREEVENT_GROUND_JUMP)
+				GameServer()->CreateSound(m_Pos, SOUND_PLAYER_JUMP, TeamMaskExceptSelfAndSixup);
+
+			if(Events & COREEVENT_HOOK_ATTACH_PLAYER)
+				GameServer()->CreateSound(m_Pos, SOUND_HOOK_ATTACH_PLAYER, TeamMaskExceptSixup);
+
+			if(Events & COREEVENT_HOOK_ATTACH_GROUND)
+				GameServer()->CreateSound(m_Pos, SOUND_HOOK_ATTACH_GROUND, TeamMaskExceptSelfAndSixup);
+
+			if(Events & COREEVENT_HOOK_HIT_NOHOOK)
+				GameServer()->CreateSound(m_Pos, SOUND_HOOK_NOATTACH, TeamMaskExceptSelfAndSixup);
+		}
+
+		if(Events & COREEVENT_GROUND_JUMP)
+			m_TriggeredEvents7 |= protocol7::COREEVENTFLAG_GROUND_JUMP;
+		if(Events & COREEVENT_AIR_JUMP)
+			m_TriggeredEvents7 |= protocol7::COREEVENTFLAG_AIR_JUMP;
+		if(Events & COREEVENT_HOOK_ATTACH_PLAYER)
+			m_TriggeredEvents7 |= protocol7::COREEVENTFLAG_HOOK_ATTACH_PLAYER;
+		if(Events & COREEVENT_HOOK_ATTACH_GROUND)
+			m_TriggeredEvents7 |= protocol7::COREEVENTFLAG_HOOK_ATTACH_GROUND;
+		if(Events & COREEVENT_HOOK_HIT_NOHOOK)
+			m_TriggeredEvents7 |= protocol7::COREEVENTFLAG_HOOK_HIT_NOHOOK;
+	}
+
+	if(m_pPlayer->GetTeam() == TEAM_SPECTATORS)
+	{
+		m_Pos.x = m_Input.m_TargetX;
+		m_Pos.y = m_Input.m_TargetY;
+	}
+
+	// update the m_SendCore if needed
+	{
+		CNetObj_Character Predicted;
+		CNetObj_Character Current;
+		mem_zero(&Predicted, sizeof(Predicted));
+		mem_zero(&Current, sizeof(Current));
+		m_ReckoningCore.Write(&Predicted);
+		m_Core.Write(&Current);
+
+		// only allow dead reckoning for a top of 3 seconds
+		if(m_Core.m_Reset || m_ReckoningTick + Server()->TickSpeed() * 3 < Server()->Tick() || mem_comp(&Predicted, &Current, sizeof(CNetObj_Character)) != 0)
+		{
+			m_ReckoningTick = Server()->Tick();
+			m_SendCore = m_Core;
+			m_ReckoningCore = m_Core;
+			m_Core.m_Reset = false;
+		}
+	}
+}
+
+void CCharacter::TickPaused()
+{
+	++m_AttackTick;
+	++m_DamageTakenTick;
+	++m_Core.m_Ninja.m_ActivationTick;
+	++m_ReckoningTick;
+	if(m_LastAction != -1)
+		++m_LastAction;
+	if(m_Core.m_ActiveWeapon >= 0 && m_Core.m_aWeapons[m_Core.m_ActiveWeapon].m_AmmoRegenStart > -1)
+		++m_Core.m_aWeapons[m_Core.m_ActiveWeapon].m_AmmoRegenStart;
+	if(m_EmoteStop > -1)
+		++m_EmoteStop;
+}
+
+bool CCharacter::IncreaseHealth(int Amount)
+{
+	if(m_Health >= 10)
+		return false;
+	m_Health = std::clamp(m_Health + Amount, 0, 10);
+	return true;
+}
+
+bool CCharacter::IncreaseArmor(int Amount)
+{
+	if(m_Armor >= 10)
+		return false;
+	m_Armor = std::clamp(m_Armor + Amount, 0, 10);
+	return true;
+}
+
+void CCharacter::StopRecording()
+{
+	if(Server()->IsRecording(m_pPlayer->GetCid()))
+	{
+		CPlayerData *pData = GameServer()->Score()->PlayerData(m_pPlayer->GetCid());
+
+		if(pData->m_RecordStopTick - Server()->Tick() <= Server()->TickSpeed() && pData->m_RecordStopTick != -1)
+			Server()->SaveDemo(m_pPlayer->GetCid(), pData->m_RecordFinishTime);
+		else
+			Server()->StopRecord(m_pPlayer->GetCid());
+
+		pData->m_RecordStopTick = -1;
+	}
+}
+
+void CCharacter::Die(int Killer, int Weapon, bool SendKillMsg)
+{
+	if(Killer != WEAPON_GAME && m_aSetSavePos[RESCUEMODE_AUTO])
+		GetPlayer()->m_LastDeath = m_aRescueTee[RESCUEMODE_AUTO];
+	StopRecording();
+	int ModeSpecial = GameServer()->m_pController->OnCharacterDeath(this, GameServer()->m_apPlayers[Killer], Weapon);
+
+	log_info("game", "kill killer='%d:%s' victim='%d:%s' weapon=%d special=%d",
+		Killer, Server()->ClientName(Killer),
+		m_pPlayer->GetCid(), Server()->ClientName(m_pPlayer->GetCid()), Weapon, ModeSpecial);
+
+	if(SendKillMsg)
+	{
+		SendDeathMessageIfNotInLockedTeam(Killer, Weapon, ModeSpecial);
+	}
+
+	// a nice sound, and bursting tee death effect
+	GameServer()->CreateSound(m_Pos, SOUND_PLAYER_DIE, TeamMask());
+	GameServer()->CreateDeath(m_Pos, m_pPlayer->GetCid(), TeamMask());
+
+	// this is to rate limit respawning to 3 secs
+	m_pPlayer->m_PreviousDieTick = m_pPlayer->m_DieTick;
+	m_pPlayer->m_DieTick = Server()->Tick();
+
+	m_Alive = false;
+	SetSolo(false);
+
+	GameServer()->m_World.RemoveEntity(this);
+	GameServer()->m_World.m_Core.m_apCharacters[m_pPlayer->GetCid()] = nullptr;
+	Teams()->OnCharacterDeath(GetPlayer()->GetCid(), Weapon);
+	CancelSwapRequests();
+	if(m_pPlayer && m_pPlayer->m_IsInfected && !m_pPlayer->m_IsZombieBot)
+	{
+		vec2 DeathPos = m_Pos;
+		m_pPlayer->SetInfected(false);
+		GameServer()->SpawnZombieBot(DeathPos);
+	}
+
+}
+
+bool CCharacter::TakeDamage(vec2 Force, int Dmg, int From, int Weapon)
+{
+	if(Dmg)
+	{
+		SetEmote(EMOTE_PAIN, Server()->Tick() + 500 * Server()->TickSpeed() / 1000);
+	}
+	if(From >= 0 && From < MAX_CLIENTS && From != m_pPlayer->GetCid() && GameServer()->m_apPlayers[From])
+	{
+		CPlayer *pAttacker = GameServer()->m_apPlayers[From];
+		if((pAttacker->m_IsZombieBot || pAttacker->m_IsInfected) && !IsSuper() && !m_pPlayer->m_IsZombieBot && !m_pPlayer->m_IsInfected)
+		{
+			m_pPlayer->SetInfected(true);
+			char aBuf[128];
+			str_format(aBuf, sizeof(aBuf), "'%s' was infected!", Server()->ClientName(m_pPlayer->GetCid()));
+			GameServer()->SendChat(-1, TEAM_ALL, aBuf);
+		}
+	}
+
+	vec2 Temp = m_Core.m_Vel + Force;
+	m_Core.m_Vel = ClampVel(m_MoveRestrictions, Temp);
+
+	return true;
+}
+
+void CCharacter::SendDeathMessageIfNotInLockedTeam(int Killer, int Weapon, int ModeSpecial)
+{
+	if((Team() == TEAM_FLOCK || Teams()->TeamFlock(Team()) || Teams()->TeamSize(Team()) == 1 || Teams()->GetTeamState(Team()) == ETeamState::OPEN || !Teams()->TeamLocked(Team())))
+	{
+		CNetMsg_Sv_KillMsg Msg;
+		Msg.m_Killer = Killer;
+		Msg.m_Victim = m_pPlayer->GetCid();
+		Msg.m_Weapon = Weapon;
+		Msg.m_ModeSpecial = ModeSpecial;
+		Server()->SendPackMsg(&Msg, MSGFLAG_VITAL, -1);
+	}
+}
+
+void CCharacter::CancelSwapRequests()
+{
+	for(auto &pPlayer : GameServer()->m_apPlayers)
+	{
+		if(pPlayer && pPlayer->m_SwapTargetsClientId == GetPlayer()->GetCid())
+			pPlayer->m_SwapTargetsClientId = -1;
+	}
+	GetPlayer()->m_SwapTargetsClientId = -1;
+}
+
+void CCharacter::SnapCharacter(int SnappingClient, int MapId)
+{
+	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
+	CCharacterCore *pCore;
+	int Weapon = m_Core.m_ActiveWeapon, AmmoCount = 0,
+	    Health = 0, Armor = 0;
+	int Emote = DetermineEyeEmote();
+	int Tick;
+	if(!m_ReckoningTick || GameServer()->m_pController->IsGamePaused())
+	{
+		Tick = 0;
+		pCore = &m_Core;
+	}
+	else
+	{
+		Tick = m_ReckoningTick;
+		pCore = &m_SendCore;
+	}
+	// the clients only know the vanilla weapons, so the extra weapons are shown as the closest vanilla one
+	if(m_ActiveExtra == EXTRAWEAPON_FIREBALL)
+		Weapon = WEAPON_GRENADE;
+	else if(m_ActiveExtra == EXTRAWEAPON_LASERWEB)
+		Weapon = WEAPON_LASER;
+
+	// use ninja graphic for old clients if player is frozen
+	if((m_Core.m_DeepFrozen || m_FreezeTime > 0) && SnappingClientVersion < VERSION_DDNET_NEW_HUD)
+		Weapon = WEAPON_NINJA;
+
+	// solo, collision, jetpack and ninjajetpack prediction
+	if(m_pPlayer->GetCid() == SnappingClient)
+	{
+		int Faketuning = 0;
+		if(m_pPlayer->GetClientVersion() < VERSION_DDNET_NEW_HUD)
+		{
+			if(m_Core.m_Jetpack && Weapon != WEAPON_NINJA)
+				Faketuning |= FAKETUNE_JETPACK;
+			if(m_Core.m_Solo)
+				Faketuning |= FAKETUNE_SOLO;
+			if(m_Core.m_HammerHitDisabled)
+				Faketuning |= FAKETUNE_NOHAMMER;
+			if(m_Core.m_CollisionDisabled)
+				Faketuning |= FAKETUNE_NOCOLL;
+			if(m_Core.m_HookHitDisabled)
+				Faketuning |= FAKETUNE_NOHOOK;
+			if(!m_Core.m_EndlessJump && m_Core.m_Jumps == 0)
+				Faketuning |= FAKETUNE_NOJUMP;
+		}
+		if(Faketuning != m_NeededFaketuning)
+		{
+			m_NeededFaketuning = Faketuning;
+			GameServer()->SendTuningParams(m_pPlayer->GetCid(), m_TuneZone); // update tunings
+		}
+	}
+
+	// use ninja graphic and set ammo count if player has ninjajetpack
+	if(m_pPlayer->m_NinjaJetpack && m_Core.m_Jetpack && m_Core.m_ActiveWeapon == WEAPON_GUN && !m_Core.m_DeepFrozen && m_FreezeTime == 0 && !m_Core.m_HasTelegunGun)
+	{
+		Weapon = WEAPON_NINJA;
+		AmmoCount = 10;
+	}
+
+	if(m_pPlayer->GetCid() == SnappingClient || SnappingClient == SERVER_DEMO_CLIENT ||
+		(!g_Config.m_SvStrictSpectateMode && m_pPlayer->GetCid() == GameServer()->m_apPlayers[SnappingClient]->SpectatorId()))
+	{
+		Health = m_Health;
+		Armor = m_Armor;
+		AmmoCount = (m_FreezeTime == 0 && m_Core.m_ActiveWeapon >= 0) ? m_Core.m_aWeapons[m_Core.m_ActiveWeapon].m_Ammo : 0;
+		if(m_ActiveExtra != -1)
+			AmmoCount = -1;
+	}
+
+	if(!Server()->IsSixup(SnappingClient))
+	{
+		CNetObj_Character Character = {};
+
+		pCore->Write(&Character);
+
+		Character.m_Tick = Tick;
+		Character.m_Emote = Emote;
+
+		if(!Server()->Translate(Character.m_HookedPlayer, SnappingClient))
+			Character.m_HookedPlayer = -1;
+
+		Character.m_AttackTick = m_AttackTick;
+		Character.m_Direction = m_Input.m_Direction;
+		Character.m_Weapon = Weapon;
+		Character.m_AmmoCount = AmmoCount;
+		Character.m_Health = Health;
+		Character.m_Armor = Armor;
+		Character.m_PlayerFlags = GetPlayer()->m_PlayerFlags;
+
+		Server()->SnapNewItem(MapId, Character);
+	}
+	else
+	{
+		protocol7::CNetObj_Character Character = {};
+
+		pCore->Write(reinterpret_cast<CNetObj_CharacterCore *>(static_cast<protocol7::CNetObj_CharacterCore *>(&Character)));
+		if(Character.m_Angle > (int)(pi * 256.0f))
+		{
+			Character.m_Angle -= (int)(2.0f * pi * 256.0f);
+		}
+
+		if(!Server()->Translate(Character.m_HookedPlayer, SnappingClient))
+			Character.m_HookedPlayer = -1;
+
+		// m_HookTick can be negative when using the hook_duration tune, which 0.7 clients
+		// will consider invalid. https://github.com/ddnet/ddnet/issues/3915
+		Character.m_HookTick = std::max(0, Character.m_HookTick);
+
+		Character.m_Tick = Tick;
+		Character.m_Emote = Emote;
+		Character.m_AttackTick = m_AttackTick;
+		Character.m_Direction = m_Input.m_Direction;
+		Character.m_Weapon = Weapon;
+		Character.m_AmmoCount = AmmoCount;
+
+		if(m_FreezeTime > 0 || m_Core.m_DeepFrozen)
+			Character.m_AmmoCount = m_Core.m_FreezeStart + g_Config.m_SvFreezeDelay * Server()->TickSpeed();
+		else if(Weapon == WEAPON_NINJA)
+			Character.m_AmmoCount = m_Core.m_Ninja.m_ActivationTick + g_pData->m_Weapons.m_Ninja.m_Duration * Server()->TickSpeed() / 1000;
+
+		Character.m_Health = Health;
+		Character.m_Armor = Armor;
+		Character.m_TriggeredEvents = m_TriggeredEvents7;
+
+		Server()->SnapNewItem(MapId, Character);
+	}
+}
+
+bool CCharacter::CanSnapCharacter(int SnappingClient)
+{
+	if(SnappingClient == SERVER_DEMO_CLIENT)
+		return true;
+
+	CCharacter *pSnapChar = GameServer()->GetPlayerChar(SnappingClient);
+	CPlayer *pSnapPlayer = GameServer()->m_apPlayers[SnappingClient];
+
+	if(pSnapPlayer->GetTeam() == TEAM_SPECTATORS || pSnapPlayer->IsPaused())
+	{
+		if(pSnapPlayer->SpectatorId() != SPEC_FREEVIEW && !CanCollide(pSnapPlayer->SpectatorId()) && (pSnapPlayer->m_ShowOthers == SHOW_OTHERS_OFF || (pSnapPlayer->m_ShowOthers == SHOW_OTHERS_ONLY_TEAM && !SameTeam(pSnapPlayer->SpectatorId()))))
+			return false;
+		else if(pSnapPlayer->SpectatorId() == SPEC_FREEVIEW && !CanCollide(SnappingClient) && pSnapPlayer->m_SpecTeam && !SameTeam(SnappingClient))
+			return false;
+	}
+	else if(pSnapChar && !pSnapChar->m_Core.m_Super && !CanCollide(SnappingClient) && (pSnapPlayer->m_ShowOthers == SHOW_OTHERS_OFF || (pSnapPlayer->m_ShowOthers == SHOW_OTHERS_ONLY_TEAM && !SameTeam(SnappingClient))))
+		return false;
+
+	return true;
+}
+
+bool CCharacter::IsSnappingCharacterInView(int SnappingClientId)
+{
+	// A player may not be clipped away if their hook or a hook attached to them is in the field of view
+	bool PlayerAndHookNotInView = NetworkClippedLine(SnappingClientId, m_Pos, m_Core.m_HookPos);
+	bool AttachedHookInView = false;
+	if(PlayerAndHookNotInView)
+	{
+		for(const auto &AttachedPlayerId : m_Core.m_AttachedPlayers)
+		{
+			const CCharacter *pOtherPlayer = GameServer()->GetPlayerChar(AttachedPlayerId);
+			if(pOtherPlayer && pOtherPlayer->m_Core.HookedPlayer() == m_pPlayer->GetCid())
+			{
+				if(!NetworkClippedLine(SnappingClientId, m_Pos, pOtherPlayer->m_Pos))
+				{
+					AttachedHookInView = true;
+					break;
+				}
+			}
+		}
+	}
+	if(PlayerAndHookNotInView && !AttachedHookInView)
+	{
+		return false;
+	}
+	return true;
+}
+
+void CCharacter::Snap(int SnappingClient)
+{
+	if(m_IsNpcZombie && m_NpcSnapId)
+	{
+		int NpcId = *m_NpcSnapId;
+		if(!Server()->IsSixup(SnappingClient))
+		{
+			CNetObj_ClientInfo ClientInfo = {};
+			StrToInts(ClientInfo.m_aName, std::size(ClientInfo.m_aName), "Zombie");
+			StrToInts(ClientInfo.m_aClan, std::size(ClientInfo.m_aClan), "TeeLabs");
+			ClientInfo.m_Country = -1;
+			StrToInts(ClientInfo.m_aSkin, std::size(ClientInfo.m_aSkin), "cammo");
+			ClientInfo.m_UseCustomColor = 1;
+			ClientInfo.m_ColorBody = 5635840;
+			ClientInfo.m_ColorFeet = 5635840;
+			Server()->SnapNewItem(NpcId, ClientInfo);
+
+			CNetObj_PlayerInfo PlayerInfo = {};
+			PlayerInfo.m_Latency = 0;
+			PlayerInfo.m_Score = 0;
+			PlayerInfo.m_Local = 0;
+			PlayerInfo.m_ClientId = NpcId;
+			PlayerInfo.m_Team = TEAM_GAME;
+			Server()->SnapNewItem(NpcId, PlayerInfo);
+
+			CNetObj_Character Character = {};
+			m_Core.Write(&Character);
+			Character.m_Tick = 0;
+			Character.m_Emote = EMOTE_ANGRY;
+			Character.m_HookedPlayer = -1;
+			Character.m_AttackTick = m_AttackTick;
+			Character.m_Direction = m_Input.m_Direction;
+			Character.m_Weapon = WEAPON_HAMMER;
+			Character.m_AmmoCount = 0;
+			Character.m_Health = 10;
+			Character.m_Armor = 0;
+			Character.m_PlayerFlags = 0;
+			Server()->SnapNewItem(NpcId, Character);
+		}
+		return;
+	}
+
+	if(!CanSnapCharacter(SnappingClient))
+	{
+		return;
+	}
+
+	// always snap the snapping client, even if it is not in view
+	if(!IsSnappingCharacterInView(SnappingClient) && m_pPlayer->GetCid() != SnappingClient)
+		return;
+
+	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
+
+	// Translate id, if we are not in the map of the other person display us as weapon and our hook as a laser.
+	// This shouldn't happen but is realistically impossible to avoid as soon as you zoom out a little or simply
+	// more than 62 tees are around you. A bug might also occur in the playermapping algorithm, so best practice is to never let
+	// a player be confused by why they got hooked or why some projectiles randomly appear by showing the player as weapon.
+	int TranslatedId = m_pPlayer->GetCid();
+	if(SnappingClient > -1 && !Server()->Translate(TranslatedId, SnappingClient))
+	{
+		CSnapContext SnapContext = CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient);
+
+		int Subtype = GetActiveWeapon();
+		int Type = Subtype == WEAPON_NINJA ? POWERUP_NINJA : POWERUP_WEAPON;
+		if(m_aUntranslatedId[EUntranslatedMap::ID_WEAPON])
+			GameServer()->SnapPickup(SnapContext, *m_aUntranslatedId[EUntranslatedMap::ID_WEAPON], m_Pos, Type, Subtype, 0, PICKUPFLAG_NO_PREDICT);
+
+		if(m_Core.m_HookState != HOOK_IDLE && m_Core.m_HookState != HOOK_RETRACTED && m_aUntranslatedId[EUntranslatedMap::ID_HOOK])
+		{
+			int StartTick = Server()->Tick() - 3;
+			GameServer()->SnapLaserObject(SnapContext, *m_aUntranslatedId[EUntranslatedMap::ID_HOOK], m_Core.m_HookPos, m_Pos, StartTick, -1, LASERTYPE_RIFLE);
+		}
+		return;
+	}
+
+	// otherwise show our normal tee and send ddnet character stuff
+	SnapCharacter(SnappingClient, TranslatedId);
+
+	CNetObj_DDNetCharacter DDNetCharacter = {};
+	DDNetCharacter.m_Flags = 0;
+	if(m_Core.m_Solo)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_SOLO;
+	if(m_Core.m_Super)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_SUPER;
+	if(m_Core.m_Invincible)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_INVINCIBLE;
+	if(m_Core.m_EndlessHook)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_ENDLESS_HOOK;
+	if(m_Core.m_CollisionDisabled || !GetTuning(m_TuneZone)->m_PlayerCollision)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_COLLISION_DISABLED;
+	if(m_Core.m_HookHitDisabled || !GetTuning(m_TuneZone)->m_PlayerHooking)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_HOOK_HIT_DISABLED;
+	if(m_Core.m_EndlessJump)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_ENDLESS_JUMP;
+	if(m_Core.m_Jetpack)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_JETPACK;
+	if(m_Core.m_HammerHitDisabled)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_HAMMER_HIT_DISABLED;
+	if(m_Core.m_ShotgunHitDisabled)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_SHOTGUN_HIT_DISABLED;
+	if(m_Core.m_GrenadeHitDisabled)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_GRENADE_HIT_DISABLED;
+	if(m_Core.m_LaserHitDisabled)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_LASER_HIT_DISABLED;
+	if(m_Core.m_HasTelegunGun)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_TELEGUN_GUN;
+	if(m_Core.m_HasTelegunGrenade)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_TELEGUN_GRENADE;
+	if(m_Core.m_HasTelegunLaser)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_TELEGUN_LASER;
+	if(m_Core.m_aWeapons[WEAPON_HAMMER].m_Got)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_WEAPON_HAMMER;
+	if(m_Core.m_aWeapons[WEAPON_GUN].m_Got)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_WEAPON_GUN;
+	if(m_Core.m_aWeapons[WEAPON_SHOTGUN].m_Got)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_WEAPON_SHOTGUN;
+	if(m_Core.m_aWeapons[WEAPON_GRENADE].m_Got)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_WEAPON_GRENADE;
+	if(m_Core.m_aWeapons[WEAPON_LASER].m_Got)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_WEAPON_LASER;
+	if(m_Core.m_ActiveWeapon == WEAPON_NINJA)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_WEAPON_NINJA;
+	if(m_Core.m_LiveFrozen)
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_MOVEMENTS_DISABLED;
+
+	DDNetCharacter.m_FreezeEnd = m_Core.m_DeepFrozen ? -1 : (m_FreezeTime == 0 ? 0 : Server()->Tick() + m_FreezeTime);
+	DDNetCharacter.m_Jumps = m_Core.m_Jumps;
+	DDNetCharacter.m_TeleCheckpoint = m_TeleCheckpoint;
+
+	int StrongWeakId = m_StrongWeakId;
+	if(!Server()->ClientSupportsServerMaxClients(SnappingClient) && SnappingClient >= 0 && GameServer()->m_apPlayers[SnappingClient])
+		StrongWeakId = GameServer()->m_apPlayers[SnappingClient]->m_aStrongWeakId[TranslatedId];
+	DDNetCharacter.m_StrongWeakId = StrongWeakId;
+
+	// Display Information
+	DDNetCharacter.m_JumpedTotal = m_Core.m_JumpedTotal;
+	DDNetCharacter.m_NinjaActivationTick = m_Core.m_Ninja.m_ActivationTick;
+	DDNetCharacter.m_FreezeStart = m_Core.m_FreezeStart;
+	if(m_Core.m_IsInFreeze)
+	{
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_IN_FREEZE;
+	}
+	if(Teams()->IsPractice(Team()))
+	{
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_PRACTICE_MODE;
+	}
+	if(Teams()->TeamLocked(Team()))
+	{
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_LOCK_MODE;
+	}
+	if(Teams()->TeamFlock(Team()))
+	{
+		DDNetCharacter.m_Flags |= CHARACTERFLAG_TEAM0_MODE;
+	}
+	DDNetCharacter.m_TargetX = m_Core.m_Input.m_TargetX;
+	DDNetCharacter.m_TargetY = m_Core.m_Input.m_TargetY;
+
+	// OVERRIDE_NONE is the default value, the object is zeroed, so it would incorrectly become 0
+	DDNetCharacter.m_TuneZoneOverride = TuneZone::OVERRIDE_NONE;
+		if(m_FireballActive)
+	{
+		CSnapContext SnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient);
+		for(const auto &Orb : m_aFireballOrbs)
+		{
+			if(!Orb.m_Active || !Orb.m_SnapId)
+				continue;
+
+			GameServer()->SnapLaserObject(SnapContext, *Orb.m_SnapId, Orb.m_Pos + vec2(6.0f, 0.0f), Orb.m_Pos - vec2(6.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_SHOTGUN);
+
+		}
+	}
+
+	Server()->SnapNewItem(TranslatedId, DDNetCharacter);
+}
+
+void CCharacter::PostGlobalSnap()
+{
+	m_TriggeredEvents7 = 0;
+}
+
+// DDRace
+
+bool CCharacter::CanCollide(int ClientId)
+{
+	return Teams()->m_Core.CanCollide(GetPlayer()->GetCid(), ClientId);
+}
+bool CCharacter::SameTeam(int ClientId)
+{
+	return Teams()->m_Core.SameTeam(GetPlayer()->GetCid(), ClientId);
+}
+
+int CCharacter::Team()
+{
+	return Teams()->m_Core.Team(m_pPlayer->GetCid());
+}
+
+void CCharacter::FillAntibot(CAntibotCharacterData *pData)
+{
+	pData->m_Pos = m_Pos;
+	pData->m_Vel = m_Core.m_Vel;
+	pData->m_Angle = m_Core.m_Angle;
+	pData->m_HookedPlayer = m_Core.HookedPlayer();
+	pData->m_SpawnTick = m_SpawnTick;
+	pData->m_WeaponChangeTick = m_WeaponChangeTick;
+
+	// 0
+	pData->m_aLatestInputs[0].m_Direction = m_LatestInput.m_Direction;
+	pData->m_aLatestInputs[0].m_TargetX = m_LatestInput.m_TargetX;
+	pData->m_aLatestInputs[0].m_TargetY = m_LatestInput.m_TargetY;
+	pData->m_aLatestInputs[0].m_Jump = m_LatestInput.m_Jump;
+	pData->m_aLatestInputs[0].m_Fire = m_LatestInput.m_Fire;
+	pData->m_aLatestInputs[0].m_Hook = m_LatestInput.m_Hook;
+	pData->m_aLatestInputs[0].m_PlayerFlags = m_LatestInput.m_PlayerFlags;
+	pData->m_aLatestInputs[0].m_WantedWeapon = m_LatestInput.m_WantedWeapon;
+	pData->m_aLatestInputs[0].m_NextWeapon = m_LatestInput.m_NextWeapon;
+	pData->m_aLatestInputs[0].m_PrevWeapon = m_LatestInput.m_PrevWeapon;
+
+	// 1
+	pData->m_aLatestInputs[1].m_Direction = m_LatestPrevInput.m_Direction;
+	pData->m_aLatestInputs[1].m_TargetX = m_LatestPrevInput.m_TargetX;
+	pData->m_aLatestInputs[1].m_TargetY = m_LatestPrevInput.m_TargetY;
+	pData->m_aLatestInputs[1].m_Jump = m_LatestPrevInput.m_Jump;
+	pData->m_aLatestInputs[1].m_Fire = m_LatestPrevInput.m_Fire;
+	pData->m_aLatestInputs[1].m_Hook = m_LatestPrevInput.m_Hook;
+	pData->m_aLatestInputs[1].m_PlayerFlags = m_LatestPrevInput.m_PlayerFlags;
+	pData->m_aLatestInputs[1].m_WantedWeapon = m_LatestPrevInput.m_WantedWeapon;
+	pData->m_aLatestInputs[1].m_NextWeapon = m_LatestPrevInput.m_NextWeapon;
+	pData->m_aLatestInputs[1].m_PrevWeapon = m_LatestPrevInput.m_PrevWeapon;
+
+	// 2
+	pData->m_aLatestInputs[2].m_Direction = m_LatestPrevPrevInput.m_Direction;
+	pData->m_aLatestInputs[2].m_TargetX = m_LatestPrevPrevInput.m_TargetX;
+	pData->m_aLatestInputs[2].m_TargetY = m_LatestPrevPrevInput.m_TargetY;
+	pData->m_aLatestInputs[2].m_Jump = m_LatestPrevPrevInput.m_Jump;
+	pData->m_aLatestInputs[2].m_Fire = m_LatestPrevPrevInput.m_Fire;
+	pData->m_aLatestInputs[2].m_Hook = m_LatestPrevPrevInput.m_Hook;
+	pData->m_aLatestInputs[2].m_PlayerFlags = m_LatestPrevPrevInput.m_PlayerFlags;
+	pData->m_aLatestInputs[2].m_WantedWeapon = m_LatestPrevPrevInput.m_WantedWeapon;
+	pData->m_aLatestInputs[2].m_NextWeapon = m_LatestPrevPrevInput.m_NextWeapon;
+	pData->m_aLatestInputs[2].m_PrevWeapon = m_LatestPrevPrevInput.m_PrevWeapon;
+}
+
+void CCharacter::HandleBroadcast()
+{
+	CPlayerData *pData = GameServer()->Score()->PlayerData(m_pPlayer->GetCid());
+
+	if(m_DDRaceState == ERaceState::STARTED && m_pPlayer->GetClientVersion() == VERSION_VANILLA && !Server()->IsSixup(m_pPlayer->GetCid()) &&
+		m_LastTimeCpBroadcasted != m_LastTimeCp && m_LastTimeCp > -1 &&
+		m_TimeCpBroadcastEndTick > Server()->Tick() && pData->m_BestTime && pData->m_aBestTimeCp[m_LastTimeCp] != 0)
+	{
+		char aBroadcast[128];
+		float Diff = m_aCurrentTimeCp[m_LastTimeCp] - pData->m_aBestTimeCp[m_LastTimeCp];
+		str_format(aBroadcast, sizeof(aBroadcast), "Checkpoint | Diff : %+5.2f", Diff);
+		GameServer()->SendBroadcast(aBroadcast, m_pPlayer->GetCid());
+		m_LastTimeCpBroadcasted = m_LastTimeCp;
+		m_LastBroadcast = Server()->Tick();
+	}
+	else if((m_pPlayer->m_TimerType == CPlayer::TIMERTYPE_BROADCAST || m_pPlayer->m_TimerType == CPlayer::TIMERTYPE_GAMETIMER_AND_BROADCAST) && m_DDRaceState == ERaceState::STARTED && m_LastBroadcast + Server()->TickSpeed() * g_Config.m_SvTimeInBroadcastInterval <= Server()->Tick())
+	{
+		char aBuf[32];
+		int Time = (int64_t)100 * ((float)(Server()->Tick() - m_StartTime) / ((float)Server()->TickSpeed()));
+		str_time(Time, ETimeFormat::HOURS, aBuf, sizeof(aBuf));
+		GameServer()->SendBroadcast(aBuf, m_pPlayer->GetCid(), false);
+		m_LastTimeCpBroadcasted = m_LastTimeCp;
+		m_LastBroadcast = Server()->Tick();
+	}
+}
+
+void CCharacter::HandleSkippableTiles(int Index)
+{
+	// handle death-tiles and leaving gamelayer
+	if((Collision()->GetCollisionAt(m_Pos.x + GetProximityRadius() / 3.f, m_Pos.y - GetProximityRadius() / 3.f) == TILE_DEATH ||
+		   Collision()->GetCollisionAt(m_Pos.x + GetProximityRadius() / 3.f, m_Pos.y + GetProximityRadius() / 3.f) == TILE_DEATH ||
+		   Collision()->GetCollisionAt(m_Pos.x - GetProximityRadius() / 3.f, m_Pos.y - GetProximityRadius() / 3.f) == TILE_DEATH ||
+		   Collision()->GetCollisionAt(m_Pos.x - GetProximityRadius() / 3.f, m_Pos.y + GetProximityRadius() / 3.f) == TILE_DEATH ||
+		   Collision()->GetFrontCollisionAt(m_Pos.x + GetProximityRadius() / 3.f, m_Pos.y - GetProximityRadius() / 3.f) == TILE_DEATH ||
+		   Collision()->GetFrontCollisionAt(m_Pos.x + GetProximityRadius() / 3.f, m_Pos.y + GetProximityRadius() / 3.f) == TILE_DEATH ||
+		   Collision()->GetFrontCollisionAt(m_Pos.x - GetProximityRadius() / 3.f, m_Pos.y - GetProximityRadius() / 3.f) == TILE_DEATH ||
+		   Collision()->GetFrontCollisionAt(m_Pos.x - GetProximityRadius() / 3.f, m_Pos.y + GetProximityRadius() / 3.f) == TILE_DEATH) &&
+		!m_Core.m_Super && !m_Core.m_Invincible && !(Team() && Teams()->TeeFinished(m_pPlayer->GetCid())))
+	{
+		if(Teams()->IsPractice(Team()))
+		{
+			Freeze();
+			// Rate limit death effects to once per second
+			if(Server()->Tick() - m_pPlayer->m_DieTick >= Server()->TickSpeed())
+			{
+				m_pPlayer->m_DieTick = Server()->Tick();
+				GameServer()->CreateSound(m_Pos, SOUND_PLAYER_DIE, TeamMask());
+				GameServer()->CreateDeath(m_Pos, m_pPlayer->GetCid(), TeamMask());
+			}
+		}
+		else
+		{
+			Die(m_pPlayer->GetCid(), WEAPON_WORLD);
+			return;
+		}
+	}
+
+	if(GameLayerClipped(m_Pos))
+	{
+		Die(m_pPlayer->GetCid(), WEAPON_WORLD);
+		return;
+	}
+
+	if(Index < 0)
+		return;
+
+	// handle speedup tiles
+	if(Collision()->IsSpeedup(Index))
+	{
+		vec2 Direction, TempVel = m_Core.m_Vel;
+		int Force, Type, MaxSpeed = 0;
+		Collision()->GetSpeedup(Index, &Direction, &Force, &MaxSpeed, &Type);
+
+		if(Type == TILE_SPEED_BOOST_OLD)
+		{
+			float TeeAngle, SpeederAngle, DiffAngle, SpeedLeft, TeeSpeed;
+			if(Force == 255 && MaxSpeed)
+			{
+				m_Core.m_Vel = Direction * (MaxSpeed / 5);
+			}
+			else
+			{
+				if(MaxSpeed > 0 && MaxSpeed < 5)
+					MaxSpeed = 5;
+				if(MaxSpeed > 0)
+				{
+					if(Direction.x > 0.0000001f)
+						SpeederAngle = -std::atan(Direction.y / Direction.x);
+					else if(Direction.x < 0.0000001f)
+						SpeederAngle = std::atan(Direction.y / Direction.x) + 2.0f * std::asin(1.0f);
+					else if(Direction.y > 0.0000001f)
+						SpeederAngle = std::asin(1.0f);
+					else
+						SpeederAngle = std::asin(-1.0f);
+
+					if(SpeederAngle < 0)
+						SpeederAngle = 4.0f * std::asin(1.0f) + SpeederAngle;
+
+					if(TempVel.x > 0.0000001f)
+						TeeAngle = -std::atan(TempVel.y / TempVel.x);
+					else if(TempVel.x < 0.0000001f)
+						TeeAngle = std::atan(TempVel.y / TempVel.x) + 2.0f * std::asin(1.0f);
+					else if(TempVel.y > 0.0000001f)
+						TeeAngle = std::asin(1.0f);
+					else
+						TeeAngle = std::asin(-1.0f);
+
+					if(TeeAngle < 0)
+						TeeAngle = 4.0f * std::asin(1.0f) + TeeAngle;
+
+					TeeSpeed = std::sqrt(std::pow(TempVel.x, 2) + std::pow(TempVel.y, 2));
+
+					DiffAngle = SpeederAngle - TeeAngle;
+					SpeedLeft = MaxSpeed / 5.0f - std::cos(DiffAngle) * TeeSpeed;
+					// A tee at rest takes its angle from atan(0/0), leaving SpeedLeft NaN, which
+					// converts to INT_MIN. That has no absolute value, so it does not exceed.
+					const int SpeedLeftInt = round_truncate(SpeedLeft);
+					const bool Exceeds = SpeedLeftInt != std::numeric_limits<int>::min() && absolute(SpeedLeftInt) > Force;
+					if(Exceeds && SpeedLeft > 0.0000001f)
+						TempVel += Direction * Force;
+					else if(Exceeds)
+						TempVel += Direction * -Force;
+					else
+						TempVel += Direction * SpeedLeft;
+				}
+				else
+					TempVel += Direction * Force;
+
+				m_Core.m_Vel = ClampVel(m_MoveRestrictions, TempVel);
+			}
+		}
+		else if(Type == TILE_SPEED_BOOST)
+		{
+			constexpr float MaxSpeedScale = 5.0f;
+			if(MaxSpeed == 0)
+			{
+				float MaxRampSpeed = GetTuning(m_TuneZone)->m_VelrampRange / (50 * log(std::max((float)GetTuning(m_TuneZone)->m_VelrampCurvature, 1.01f)));
+				MaxSpeed = std::max(MaxRampSpeed, GetTuning(m_TuneZone)->m_VelrampStart / 50) * MaxSpeedScale;
+			}
+
+			// (signed) length of projection
+			float CurrentDirectionalSpeed = dot(Direction, m_Core.m_Vel);
+			float TempMaxSpeed = MaxSpeed / MaxSpeedScale;
+			if(CurrentDirectionalSpeed + Force > TempMaxSpeed)
+				TempVel += Direction * (TempMaxSpeed - CurrentDirectionalSpeed);
+			else
+				TempVel += Direction * Force;
+
+			m_Core.m_Vel = ClampVel(m_MoveRestrictions, TempVel);
+		}
+	}
+}
+
+bool CCharacter::IsSwitchActiveCb(unsigned char Number, void *pUser)
+{
+	CCharacter *pThis = (CCharacter *)pUser;
+	auto &aSwitchers = pThis->Switchers();
+	return !aSwitchers.empty() && pThis->Team() != TEAM_SUPER && aSwitchers[Number].m_aStatus[pThis->Team()];
+}
+
+void CCharacter::SetTimeCheckpoint(int TimeCheckpoint)
+{
+	if(TimeCheckpoint > -1 && m_DDRaceState == ERaceState::STARTED && m_aCurrentTimeCp[TimeCheckpoint] == 0.0f && m_Time != 0.0f)
+	{
+		m_LastTimeCp = TimeCheckpoint;
+		m_aCurrentTimeCp[m_LastTimeCp] = m_Time;
+		m_TimeCpBroadcastEndTick = Server()->Tick() + Server()->TickSpeed() * 2;
+		if(m_pPlayer->GetClientVersion() >= VERSION_DDRACE || Server()->IsSixup(m_pPlayer->GetCid()))
+		{
+			CPlayerData *pData = GameServer()->Score()->PlayerData(m_pPlayer->GetCid());
+			if(pData->m_aBestTimeCp[m_LastTimeCp] != 0.0f)
+			{
+				if(Server()->IsSixup(m_pPlayer->GetCid()))
+				{
+					protocol7::CNetMsg_Sv_Checkpoint Msg;
+					Msg.m_Diff = static_cast<int>(time_milliseconds_from_seconds(m_aCurrentTimeCp[m_LastTimeCp]) - time_milliseconds_from_seconds(pData->m_aBestTimeCp[m_LastTimeCp]));
+					Server()->SendPackMsg(&Msg, MSGFLAG_VITAL, m_pPlayer->GetCid());
+				}
+				else
+				{
+					CNetMsg_Sv_DDRaceTime Msg;
+					Msg.m_Time = static_cast<int>(time_even_centiseconds_from_seconds(m_Time));
+					Msg.m_Finish = 0;
+					Msg.m_Check = static_cast<int>(time_even_centiseconds_from_seconds(m_aCurrentTimeCp[m_LastTimeCp]) - time_even_centiseconds_from_seconds(pData->m_aBestTimeCp[m_LastTimeCp]));
+					Server()->SendPackMsg(&Msg, MSGFLAG_VITAL, m_pPlayer->GetCid());
+				}
+			}
+		}
+	}
+}
+
+void CCharacter::HandleTiles(int Index)
+{
+	int MapIndex = Index;
+	m_TileIndex = Collision()->GetTileIndex(MapIndex);
+	m_TileFIndex = Collision()->GetFrontTileIndex(MapIndex);
+	m_MoveRestrictions = Collision()->GetMoveRestrictions(IsSwitchActiveCb, this, m_Pos, 18.0f, MapIndex);
+	if(Index < 0)
+	{
+		m_LastRefillJumps = false;
+		m_LastPenalty = false;
+		m_LastBonus = false;
+		return;
+	}
+	SetTimeCheckpoint(Collision()->IsTimeCheckpoint(MapIndex));
+	SetTimeCheckpoint(Collision()->IsFrontTimeCheckpoint(MapIndex));
+	int TeleCheckpoint = Collision()->IsTeleCheckpoint(MapIndex);
+	if(TeleCheckpoint)
+		m_TeleCheckpoint = TeleCheckpoint;
+
+	GameServer()->m_pController->HandleCharacterTiles(this, Index);
+	if(!m_Alive)
+		return;
+
+	// freeze
+	if(((m_TileIndex == TILE_FREEZE) || (m_TileFIndex == TILE_FREEZE)) && !m_Core.m_Super && !m_Core.m_Invincible && !m_Core.m_DeepFrozen)
+	{
+		Freeze();
+	}
+	else if(((m_TileIndex == TILE_UNFREEZE) || (m_TileFIndex == TILE_UNFREEZE)) && !m_Core.m_DeepFrozen)
+		Unfreeze();
+
+	// deep freeze
+	if(((m_TileIndex == TILE_DFREEZE) || (m_TileFIndex == TILE_DFREEZE)) && !m_Core.m_Super && !m_Core.m_Invincible && !m_Core.m_DeepFrozen)
+		m_Core.m_DeepFrozen = true;
+	else if(((m_TileIndex == TILE_DUNFREEZE) || (m_TileFIndex == TILE_DUNFREEZE)) && !m_Core.m_Super && !m_Core.m_Invincible && m_Core.m_DeepFrozen)
+		m_Core.m_DeepFrozen = false;
+
+	// live freeze
+	if(((m_TileIndex == TILE_LFREEZE) || (m_TileFIndex == TILE_LFREEZE)) && !m_Core.m_Super && !m_Core.m_Invincible)
+	{
+		m_Core.m_LiveFrozen = true;
+	}
+	else if(((m_TileIndex == TILE_LUNFREEZE) || (m_TileFIndex == TILE_LUNFREEZE)) && !m_Core.m_Super && !m_Core.m_Invincible)
+	{
+		m_Core.m_LiveFrozen = false;
+	}
+
+	// endless hook
+	if(((m_TileIndex == TILE_EHOOK_ENABLE) || (m_TileFIndex == TILE_EHOOK_ENABLE)))
+	{
+		SetEndlessHook(true);
+	}
+	else if(((m_TileIndex == TILE_EHOOK_DISABLE) || (m_TileFIndex == TILE_EHOOK_DISABLE)))
+	{
+		SetEndlessHook(false);
+	}
+
+	// hit others
+	if(((m_TileIndex == TILE_HIT_DISABLE) || (m_TileFIndex == TILE_HIT_DISABLE)) && (!m_Core.m_HammerHitDisabled || !m_Core.m_ShotgunHitDisabled || !m_Core.m_GrenadeHitDisabled || !m_Core.m_LaserHitDisabled))
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can't hit others");
+		m_Core.m_HammerHitDisabled = true;
+		m_Core.m_ShotgunHitDisabled = true;
+		m_Core.m_GrenadeHitDisabled = true;
+		m_Core.m_LaserHitDisabled = true;
+	}
+	else if(((m_TileIndex == TILE_HIT_ENABLE) || (m_TileFIndex == TILE_HIT_ENABLE)) && (m_Core.m_HammerHitDisabled || m_Core.m_ShotgunHitDisabled || m_Core.m_GrenadeHitDisabled || m_Core.m_LaserHitDisabled))
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can hit others");
+		m_Core.m_ShotgunHitDisabled = false;
+		m_Core.m_GrenadeHitDisabled = false;
+		m_Core.m_HammerHitDisabled = false;
+		m_Core.m_LaserHitDisabled = false;
+	}
+
+	// collide with others
+	if(((m_TileIndex == TILE_NPC_DISABLE) || (m_TileFIndex == TILE_NPC_DISABLE)) && !m_Core.m_CollisionDisabled)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can't collide with others");
+		m_Core.m_CollisionDisabled = true;
+	}
+	else if(((m_TileIndex == TILE_NPC_ENABLE) || (m_TileFIndex == TILE_NPC_ENABLE)) && m_Core.m_CollisionDisabled)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can collide with others");
+		m_Core.m_CollisionDisabled = false;
+	}
+
+	// hook others
+	if(((m_TileIndex == TILE_NPH_DISABLE) || (m_TileFIndex == TILE_NPH_DISABLE)) && !m_Core.m_HookHitDisabled)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can't hook others");
+		m_Core.m_HookHitDisabled = true;
+	}
+	else if(((m_TileIndex == TILE_NPH_ENABLE) || (m_TileFIndex == TILE_NPH_ENABLE)) && m_Core.m_HookHitDisabled)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can hook others");
+		m_Core.m_HookHitDisabled = false;
+	}
+
+	// unlimited air jumps
+	if(((m_TileIndex == TILE_UNLIMITED_JUMPS_ENABLE) || (m_TileFIndex == TILE_UNLIMITED_JUMPS_ENABLE)) && !m_Core.m_EndlessJump)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You have unlimited air jumps");
+		m_Core.m_EndlessJump = true;
+	}
+	else if(((m_TileIndex == TILE_UNLIMITED_JUMPS_DISABLE) || (m_TileFIndex == TILE_UNLIMITED_JUMPS_DISABLE)) && m_Core.m_EndlessJump)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You don't have unlimited air jumps");
+		m_Core.m_EndlessJump = false;
+	}
+
+	// walljump
+	if((m_TileIndex == TILE_WALLJUMP) || (m_TileFIndex == TILE_WALLJUMP))
+	{
+		if(m_Core.m_Vel.y > 0 && m_Core.m_Colliding && m_Core.m_LeftWall)
+		{
+			m_Core.m_LeftWall = false;
+			m_Core.m_JumpedTotal = m_Core.m_Jumps >= 2 ? m_Core.m_Jumps - 2 : 0;
+			m_Core.m_Jumped = 1;
+		}
+	}
+
+	// jetpack gun
+	if(((m_TileIndex == TILE_JETPACK_ENABLE) || (m_TileFIndex == TILE_JETPACK_ENABLE)) && !m_Core.m_Jetpack)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You have a jetpack gun");
+		m_Core.m_Jetpack = true;
+	}
+	else if(((m_TileIndex == TILE_JETPACK_DISABLE) || (m_TileFIndex == TILE_JETPACK_DISABLE)) && m_Core.m_Jetpack)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You lost your jetpack gun");
+		m_Core.m_Jetpack = false;
+	}
+
+	// refill jumps
+	if(((m_TileIndex == TILE_REFILL_JUMPS) || (m_TileFIndex == TILE_REFILL_JUMPS)) && !m_LastRefillJumps)
+	{
+		m_Core.m_JumpedTotal = 0;
+		m_Core.m_Jumped = 0;
+		m_LastRefillJumps = true;
+	}
+	if((m_TileIndex != TILE_REFILL_JUMPS) && (m_TileFIndex != TILE_REFILL_JUMPS))
+	{
+		m_LastRefillJumps = false;
+	}
+
+	// Teleport gun
+	if(((m_TileIndex == TILE_TELE_GUN_ENABLE) || (m_TileFIndex == TILE_TELE_GUN_ENABLE)) && !m_Core.m_HasTelegunGun)
+	{
+		m_Core.m_HasTelegunGun = true;
+
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "Teleport gun enabled");
+	}
+	else if(((m_TileIndex == TILE_TELE_GUN_DISABLE) || (m_TileFIndex == TILE_TELE_GUN_DISABLE)) && m_Core.m_HasTelegunGun)
+	{
+		m_Core.m_HasTelegunGun = false;
+
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "Teleport gun disabled");
+	}
+
+	if(((m_TileIndex == TILE_TELE_GRENADE_ENABLE) || (m_TileFIndex == TILE_TELE_GRENADE_ENABLE)) && !m_Core.m_HasTelegunGrenade)
+	{
+		m_Core.m_HasTelegunGrenade = true;
+
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "Teleport grenade enabled");
+	}
+	else if(((m_TileIndex == TILE_TELE_GRENADE_DISABLE) || (m_TileFIndex == TILE_TELE_GRENADE_DISABLE)) && m_Core.m_HasTelegunGrenade)
+	{
+		m_Core.m_HasTelegunGrenade = false;
+
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "Teleport grenade disabled");
+	}
+
+	if(((m_TileIndex == TILE_TELE_LASER_ENABLE) || (m_TileFIndex == TILE_TELE_LASER_ENABLE)) && !m_Core.m_HasTelegunLaser)
+	{
+		m_Core.m_HasTelegunLaser = true;
+
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "Teleport laser enabled");
+	}
+	else if(((m_TileIndex == TILE_TELE_LASER_DISABLE) || (m_TileFIndex == TILE_TELE_LASER_DISABLE)) && m_Core.m_HasTelegunLaser)
+	{
+		m_Core.m_HasTelegunLaser = false;
+
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "Teleport laser disabled");
+	}
+
+	// stopper
+	if(m_Core.m_Vel.y > 0 && (m_MoveRestrictions & CANTMOVE_DOWN))
+	{
+		m_Core.m_Jumped = 0;
+		m_Core.m_JumpedTotal = 0;
+	}
+	ApplyMoveRestrictions();
+
+	// handle switch tiles
+	const int SwitchType = Collision()->GetSwitchType(MapIndex);
+	const int SwitchNumber = Collision()->GetSwitchNumber(MapIndex);
+	const int SwitchDelay = Collision()->GetSwitchDelay(MapIndex);
+	if(SwitchType == TILE_SWITCHOPEN && Team() != TEAM_SUPER && SwitchNumber > 0)
+	{
+		Switchers()[SwitchNumber].m_aStatus[Team()] = true;
+		Switchers()[SwitchNumber].m_aEndTick[Team()] = 0;
+		Switchers()[SwitchNumber].m_aType[Team()] = TILE_SWITCHOPEN;
+		Switchers()[SwitchNumber].m_aLastUpdateTick[Team()] = Server()->Tick();
+	}
+	else if(SwitchType == TILE_SWITCHTIMEDOPEN && Team() != TEAM_SUPER && SwitchNumber > 0)
+	{
+		Switchers()[SwitchNumber].m_aStatus[Team()] = true;
+		Switchers()[SwitchNumber].m_aEndTick[Team()] = Server()->Tick() + 1 + SwitchDelay * Server()->TickSpeed();
+		Switchers()[SwitchNumber].m_aType[Team()] = TILE_SWITCHTIMEDOPEN;
+		Switchers()[SwitchNumber].m_aLastUpdateTick[Team()] = Server()->Tick();
+	}
+	else if(SwitchType == TILE_SWITCHTIMEDCLOSE && Team() != TEAM_SUPER && SwitchNumber > 0)
+	{
+		Switchers()[SwitchNumber].m_aStatus[Team()] = false;
+		Switchers()[SwitchNumber].m_aEndTick[Team()] = Server()->Tick() + 1 + SwitchDelay * Server()->TickSpeed();
+		Switchers()[SwitchNumber].m_aType[Team()] = TILE_SWITCHTIMEDCLOSE;
+		Switchers()[SwitchNumber].m_aLastUpdateTick[Team()] = Server()->Tick();
+	}
+	else if(SwitchType == TILE_SWITCHCLOSE && Team() != TEAM_SUPER && SwitchNumber > 0)
+	{
+		Switchers()[SwitchNumber].m_aStatus[Team()] = false;
+		Switchers()[SwitchNumber].m_aEndTick[Team()] = 0;
+		Switchers()[SwitchNumber].m_aType[Team()] = TILE_SWITCHCLOSE;
+		Switchers()[SwitchNumber].m_aLastUpdateTick[Team()] = Server()->Tick();
+	}
+	else if(SwitchType == TILE_FREEZE && Team() != TEAM_SUPER && !m_Core.m_Invincible)
+	{
+		if(SwitchNumber == 0 || Switchers()[SwitchNumber].m_aStatus[Team()])
+		{
+			Freeze(SwitchDelay);
+		}
+	}
+	else if(SwitchType == TILE_DFREEZE && Team() != TEAM_SUPER && !m_Core.m_Invincible)
+	{
+		if(SwitchNumber == 0 || Switchers()[SwitchNumber].m_aStatus[Team()])
+			m_Core.m_DeepFrozen = true;
+	}
+	else if(SwitchType == TILE_DUNFREEZE && Team() != TEAM_SUPER && !m_Core.m_Invincible)
+	{
+		if(SwitchNumber == 0 || Switchers()[SwitchNumber].m_aStatus[Team()])
+			m_Core.m_DeepFrozen = false;
+	}
+	else if(SwitchType == TILE_LFREEZE && Team() != TEAM_SUPER && !m_Core.m_Invincible)
+	{
+		if(SwitchNumber == 0 || Switchers()[SwitchNumber].m_aStatus[Team()])
+		{
+			m_Core.m_LiveFrozen = true;
+		}
+	}
+	else if(SwitchType == TILE_LUNFREEZE && Team() != TEAM_SUPER && !m_Core.m_Invincible)
+	{
+		if(SwitchNumber == 0 || Switchers()[SwitchNumber].m_aStatus[Team()])
+		{
+			m_Core.m_LiveFrozen = false;
+		}
+	}
+	else if(SwitchType == TILE_HIT_ENABLE && m_Core.m_HammerHitDisabled && SwitchDelay == WEAPON_HAMMER)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can hammer hit others");
+		m_Core.m_HammerHitDisabled = false;
+	}
+	else if(SwitchType == TILE_HIT_DISABLE && !(m_Core.m_HammerHitDisabled) && SwitchDelay == WEAPON_HAMMER)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can't hammer hit others");
+		m_Core.m_HammerHitDisabled = true;
+	}
+	else if(SwitchType == TILE_HIT_ENABLE && m_Core.m_ShotgunHitDisabled && SwitchDelay == WEAPON_SHOTGUN)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can shoot others with shotgun");
+		m_Core.m_ShotgunHitDisabled = false;
+	}
+	else if(SwitchType == TILE_HIT_DISABLE && !(m_Core.m_ShotgunHitDisabled) && SwitchDelay == WEAPON_SHOTGUN)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can't shoot others with shotgun");
+		m_Core.m_ShotgunHitDisabled = true;
+	}
+	else if(SwitchType == TILE_HIT_ENABLE && m_Core.m_GrenadeHitDisabled && SwitchDelay == WEAPON_GRENADE)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can shoot others with grenade");
+		m_Core.m_GrenadeHitDisabled = false;
+	}
+	else if(SwitchType == TILE_HIT_DISABLE && !(m_Core.m_GrenadeHitDisabled) && SwitchDelay == WEAPON_GRENADE)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can't shoot others with grenade");
+		m_Core.m_GrenadeHitDisabled = true;
+	}
+	else if(SwitchType == TILE_HIT_ENABLE && m_Core.m_LaserHitDisabled && SwitchDelay == WEAPON_LASER)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can shoot others with laser");
+		m_Core.m_LaserHitDisabled = false;
+	}
+	else if(SwitchType == TILE_HIT_DISABLE && !(m_Core.m_LaserHitDisabled) && SwitchDelay == WEAPON_LASER)
+	{
+		GameServer()->SendChatTarget(GetPlayer()->GetCid(), "You can't shoot others with laser");
+		m_Core.m_LaserHitDisabled = true;
+	}
+	else if(SwitchType == TILE_JUMP)
+	{
+		int NewJumps = SwitchDelay;
+		if(NewJumps == 255)
+		{
+			NewJumps = -1;
+		}
+
+		if(NewJumps != m_Core.m_Jumps)
+		{
+			char aBuf[256];
+			if(NewJumps == -1)
+				str_copy(aBuf, "You only have your ground jump now");
+			else if(NewJumps == 1)
+				str_format(aBuf, sizeof(aBuf), "You can jump %d time", NewJumps);
+			else
+				str_format(aBuf, sizeof(aBuf), "You can jump %d times", NewJumps);
+			GameServer()->SendChatTarget(GetPlayer()->GetCid(), aBuf);
+			m_Core.m_Jumps = NewJumps;
+		}
+	}
+	else if(SwitchType == TILE_ADD_TIME && !m_LastPenalty)
+	{
+		const int Minutes = SwitchDelay;
+		const int Seconds = SwitchNumber;
+		int Team = Teams()->m_Core.Team(m_Core.m_Id);
+
+		m_StartTime -= (Minutes * 60 + Seconds) * Server()->TickSpeed();
+
+		if((g_Config.m_SvTeam == SV_TEAM_FORCED_SOLO || (Team != TEAM_FLOCK && !Teams()->TeamFlock(Team))) && Team != TEAM_SUPER)
+		{
+			for(int i = 0; i < MAX_CLIENTS; i++)
+			{
+				if(Teams()->m_Core.Team(i) == Team && i != m_Core.m_Id && GameServer()->m_apPlayers[i])
+				{
+					CCharacter *pChar = GameServer()->m_apPlayers[i]->GetCharacter();
+
+					if(pChar)
+						pChar->m_StartTime = m_StartTime;
+				}
+			}
+		}
+
+		m_LastPenalty = true;
+	}
+	else if(SwitchType == TILE_SUBTRACT_TIME && !m_LastBonus)
+	{
+		const int Minutes = SwitchDelay;
+		const int Seconds = SwitchNumber;
+		int Team = Teams()->m_Core.Team(m_Core.m_Id);
+
+		m_StartTime += (Minutes * 60 + Seconds) * Server()->TickSpeed();
+		if(m_StartTime > Server()->Tick())
+			m_StartTime = Server()->Tick();
+
+		if((g_Config.m_SvTeam == SV_TEAM_FORCED_SOLO || (Team != TEAM_FLOCK && !Teams()->TeamFlock(Team))) && Team != TEAM_SUPER)
+		{
+			for(int i = 0; i < MAX_CLIENTS; i++)
+			{
+				if(Teams()->m_Core.Team(i) == Team && i != m_Core.m_Id && GameServer()->m_apPlayers[i])
+				{
+					CCharacter *pChar = GameServer()->m_apPlayers[i]->GetCharacter();
+
+					if(pChar)
+						pChar->m_StartTime = m_StartTime;
+				}
+			}
+		}
+
+		m_LastBonus = true;
+	}
+
+	if(SwitchType != TILE_ADD_TIME)
+	{
+		m_LastPenalty = false;
+	}
+
+	if(SwitchType != TILE_SUBTRACT_TIME)
+	{
+		m_LastBonus = false;
+	}
+
+	int z = Collision()->IsTeleport(MapIndex);
+	if(!g_Config.m_SvOldTeleportHook && !g_Config.m_SvOldTeleportWeapons && z && !Collision()->TeleOuts(z - 1).empty())
+	{
+		if(m_Core.m_Super || m_Core.m_Invincible)
+			return;
+		int TeleOut = GameWorld()->m_Core.RandomOr0(Collision()->TeleOuts(z - 1).size());
+		m_Core.m_Pos = Collision()->TeleOuts(z - 1)[TeleOut];
+		if(!g_Config.m_SvTeleportHoldHook)
+		{
+			ResetHook();
+		}
+		if(g_Config.m_SvTeleportLoseWeapons)
+			ResetPickups();
+		return;
+	}
+	const int EvilTeleport = Collision()->IsEvilTeleport(MapIndex);
+	if(EvilTeleport && !Collision()->TeleOuts(EvilTeleport - 1).empty())
+	{
+		if(m_Core.m_Super || m_Core.m_Invincible)
+			return;
+		int TeleOut = GameWorld()->m_Core.RandomOr0(Collision()->TeleOuts(EvilTeleport - 1).size());
+		m_Core.m_Pos = Collision()->TeleOuts(EvilTeleport - 1)[TeleOut];
+		if(!g_Config.m_SvOldTeleportHook && !g_Config.m_SvOldTeleportWeapons)
+		{
+			m_Core.m_Vel = vec2(0, 0);
+
+			if(!g_Config.m_SvTeleportHoldHook)
+			{
+				ResetHook();
+				GameWorld()->ReleaseHooked(GetPlayer()->GetCid());
+			}
+			if(g_Config.m_SvTeleportLoseWeapons)
+			{
+				ResetPickups();
+			}
+		}
+		return;
+	}
+	if(Collision()->IsCheckEvilTeleport(MapIndex))
+	{
+		if(m_Core.m_Super || m_Core.m_Invincible)
+			return;
+		// first check if there is a TeleCheckOut for the current recorded checkpoint, if not check previous checkpoints
+		for(int k = m_TeleCheckpoint - 1; k >= 0; k--)
+		{
+			if(!Collision()->TeleCheckOuts(k).empty())
+			{
+				int TeleOut = GameWorld()->m_Core.RandomOr0(Collision()->TeleCheckOuts(k).size());
+				m_Core.m_Pos = Collision()->TeleCheckOuts(k)[TeleOut];
+				m_Core.m_Vel = vec2(0, 0);
+
+				if(!g_Config.m_SvTeleportHoldHook)
+				{
+					ResetHook();
+					GameWorld()->ReleaseHooked(GetPlayer()->GetCid());
+				}
+
+				return;
+			}
+		}
+		// if no checkpointout have been found (or if there no recorded checkpoint), teleport to start
+		vec2 SpawnPos;
+		if(GameServer()->m_pController->CanSpawn(m_pPlayer->GetTeam(), &SpawnPos, GetPlayer()->GetCid()))
+		{
+			m_Core.m_Pos = SpawnPos;
+			m_Core.m_Vel = vec2(0, 0);
+
+			if(!g_Config.m_SvTeleportHoldHook)
+			{
+				ResetHook();
+				GameWorld()->ReleaseHooked(GetPlayer()->GetCid());
+			}
+		}
+		return;
+	}
+	if(Collision()->IsCheckTeleport(MapIndex))
+	{
+		if(m_Core.m_Super || m_Core.m_Invincible)
+			return;
+		// first check if there is a TeleCheckOut for the current recorded checkpoint, if not check previous checkpoints
+		for(int k = m_TeleCheckpoint - 1; k >= 0; k--)
+		{
+			if(!Collision()->TeleCheckOuts(k).empty())
+			{
+				int TeleOut = GameWorld()->m_Core.RandomOr0(Collision()->TeleCheckOuts(k).size());
+				m_Core.m_Pos = Collision()->TeleCheckOuts(k)[TeleOut];
+
+				if(!g_Config.m_SvTeleportHoldHook)
+				{
+					ResetHook();
+				}
+
+				return;
+			}
+		}
+		// if no checkpointout have been found (or if there no recorded checkpoint), teleport to start
+		vec2 SpawnPos;
+		if(GameServer()->m_pController->CanSpawn(m_pPlayer->GetTeam(), &SpawnPos, GetPlayer()->GetCid()))
+		{
+			m_Core.m_Pos = SpawnPos;
+
+			if(!g_Config.m_SvTeleportHoldHook)
+			{
+				ResetHook();
+			}
+		}
+		return;
+	}
+}
+
+void CCharacter::HandleTuneLayer()
+{
+	m_TuneZoneOld = m_TuneZone;
+	int CurrentIndex = Collision()->GetMapIndex(m_Pos);
+	m_TuneZone = Collision()->IsTune(CurrentIndex);
+	m_Core.m_Tuning = TuningList()[m_TuneZone]; // throw tunings from specific zone into gamecore
+
+	if(m_TuneZone != m_TuneZoneOld) // don't send tunigs all the time
+	{
+		// send zone msgs
+		SendZoneMsgs();
+	}
+}
+
+void CCharacter::SendZoneMsgs()
+{
+	// send zone leave msg
+	// (m_TuneZoneOld >= 0: avoid zone leave msgs on spawn)
+	if(m_TuneZoneOld >= 0 && GameServer()->m_aaZoneLeaveMsg[m_TuneZoneOld][0])
+	{
+		const char *pCur = GameServer()->m_aaZoneLeaveMsg[m_TuneZoneOld];
+		const char *pPos;
+		while((pPos = str_find(pCur, "\\n")))
+		{
+			char aBuf[256];
+			str_copy(aBuf, pCur, pPos - pCur + 1);
+			aBuf[pPos - pCur + 1] = '\0';
+			pCur = pPos + 2;
+			GameServer()->SendChatTarget(m_pPlayer->GetCid(), aBuf);
+		}
+		GameServer()->SendChatTarget(m_pPlayer->GetCid(), pCur);
+	}
+	// send zone enter msg
+	if(GameServer()->m_aaZoneEnterMsg[m_TuneZone][0])
+	{
+		const char *pCur = GameServer()->m_aaZoneEnterMsg[m_TuneZone];
+		const char *pPos;
+		while((pPos = str_find(pCur, "\\n")))
+		{
+			char aBuf[256];
+			str_copy(aBuf, pCur, pPos - pCur + 1);
+			aBuf[pPos - pCur + 1] = '\0';
+			pCur = pPos + 2;
+			GameServer()->SendChatTarget(m_pPlayer->GetCid(), aBuf);
+		}
+		GameServer()->SendChatTarget(m_pPlayer->GetCid(), pCur);
+	}
+}
+
+IAntibot *CCharacter::Antibot()
+{
+	return GameServer()->Antibot();
+}
+
+void CCharacter::SetTeams(CGameTeams *pTeams)
+{
+	m_pTeams = pTeams;
+	m_Core.SetTeamsCore(&m_pTeams->m_Core);
+}
+
+bool CCharacter::TrySetRescue(int RescueMode)
+{
+	bool Set = false;
+	if(g_Config.m_SvRescue || ((g_Config.m_SvTeam == SV_TEAM_FORCED_SOLO || Team() > TEAM_FLOCK) && Teams()->IsValidTeamNumber(Team())))
+	{
+		// check for nearby freeze pickups
+		bool InFreezePickup = false;
+		if(!m_Core.m_IsInFreeze)
+		{
+			CEntity *apEnts[9];
+			int Num = GameWorld()->FindEntities(m_Pos, GetProximityRadius() + CPickup::ms_CollisionExtraSize, apEnts, std::size(apEnts), CGameWorld::ENTTYPE_PICKUP);
+			for(int i = 0; i < Num; ++i)
+			{
+				CPickup *pPickup = static_cast<CPickup *>(apEnts[i]);
+				if(pPickup->Type() == POWERUP_FREEZE)
+				{
+					// This uses a separate variable InFreezePickup instead of setting m_Core.m_IsInFreeze
+					// as the latter causes freezebars to flicker when standing in the freeze range of a
+					// freeze pickup. When the same code for client prediction is added, the freezebars
+					// still flicker, but only when standing at the edge of the freeze pickup's freeze range.
+					InFreezePickup = true;
+					break;
+				}
+			}
+		}
+
+		if(!m_Core.m_IsInFreeze && IsGrounded() && !m_Core.m_DeepFrozen && !InFreezePickup)
+		{
+			ForceSetRescue(RescueMode);
+			Set = true;
+		}
+	}
+
+	return Set;
+}
+
+void CCharacter::ForceSetRescue(int RescueMode)
+{
+	m_aRescueTee[RescueMode].Save(this);
+	m_aSetSavePos[RescueMode] = true;
+}
+
+void CCharacter::DDRaceTick()
+{
+	mem_copy(&m_Input, &m_SavedInput, sizeof(m_Input));
+	GameServer()->m_pController->SetArmorProgress(this, m_FreezeTime);
+	if(m_Input.m_Direction != 0 || m_Input.m_Jump != 0)
+		m_LastMove = Server()->Tick();
+
+	if(m_Core.m_LiveFrozen && !m_Core.m_Super && !m_Core.m_Invincible)
+	{
+		m_Input.m_Direction = 0;
+		m_Input.m_Jump = 0;
+		// Hook is possible in live freeze
+	}
+	if(m_FreezeTime > 0)
+	{
+		if(m_FreezeTime % Server()->TickSpeed() == Server()->TickSpeed() - 1)
+		{
+			GameServer()->CreateDamageInd(m_Pos, 0, (m_FreezeTime + 1) / Server()->TickSpeed(), TeamMask() & GameServer()->ClientsMaskExcludeClientVersionAndHigher(VERSION_DDNET_NEW_HUD));
+		}
+		m_FreezeTime--;
+		m_Input.m_Direction = 0;
+		m_Input.m_Jump = 0;
+		m_Input.m_Hook = 0;
+		if(m_FreezeTime == 1)
+			Unfreeze();
+	}
+
+	HandleTuneLayer(); // need this before coretick
+
+	// check if the tee is in any type of freeze
+	int Index = Collision()->GetPureMapIndex(m_Pos);
+	const int aTiles[] = {
+		Collision()->GetTileIndex(Index),
+		Collision()->GetFrontTileIndex(Index),
+		Collision()->GetSwitchType(Index)};
+	m_Core.m_IsInFreeze = false;
+	for(const int Tile : aTiles)
+	{
+		if(Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE || Tile == TILE_DEATH)
+		{
+			m_Core.m_IsInFreeze = true;
+			break;
+		}
+	}
+	m_Core.m_IsInFreeze |= (Collision()->GetCollisionAt(m_Pos.x + GetProximityRadius() / 3.f, m_Pos.y - GetProximityRadius() / 3.f) == TILE_DEATH ||
+				Collision()->GetCollisionAt(m_Pos.x + GetProximityRadius() / 3.f, m_Pos.y + GetProximityRadius() / 3.f) == TILE_DEATH ||
+				Collision()->GetCollisionAt(m_Pos.x - GetProximityRadius() / 3.f, m_Pos.y - GetProximityRadius() / 3.f) == TILE_DEATH ||
+				Collision()->GetCollisionAt(m_Pos.x - GetProximityRadius() / 3.f, m_Pos.y + GetProximityRadius() / 3.f) == TILE_DEATH ||
+				Collision()->GetFrontCollisionAt(m_Pos.x + GetProximityRadius() / 3.f, m_Pos.y - GetProximityRadius() / 3.f) == TILE_DEATH ||
+				Collision()->GetFrontCollisionAt(m_Pos.x + GetProximityRadius() / 3.f, m_Pos.y + GetProximityRadius() / 3.f) == TILE_DEATH ||
+				Collision()->GetFrontCollisionAt(m_Pos.x - GetProximityRadius() / 3.f, m_Pos.y - GetProximityRadius() / 3.f) == TILE_DEATH ||
+				Collision()->GetFrontCollisionAt(m_Pos.x - GetProximityRadius() / 3.f, m_Pos.y + GetProximityRadius() / 3.f) == TILE_DEATH);
+
+	// look for save position for rescue feature
+	// always update auto rescue
+	TrySetRescue(RESCUEMODE_AUTO);
+
+	m_Core.m_Id = GetPlayer()->GetCid();
+}
+
+void CCharacter::DDRacePostCoreTick()
+{
+	m_Time = (float)(Server()->Tick() - m_StartTime) / ((float)Server()->TickSpeed());
+
+	if(m_Core.m_EndlessHook || (m_Core.m_Super && g_Config.m_SvEndlessSuperHook))
+		m_Core.m_HookTick = 0;
+
+	m_FrozenLastTick = false;
+
+	if(m_Core.m_DeepFrozen && !m_Core.m_Super && !m_Core.m_Invincible)
+		Freeze();
+
+	// following jump rules can be overridden by tiles, like Refill Jumps, Stopper and Wall Jump
+	if(m_Core.m_Jumps == -1)
+	{
+		// The player has only one ground jump, so their feet are always dark
+		m_Core.m_Jumped |= 2;
+	}
+	else if(m_Core.m_Jumps == 0)
+	{
+		// The player has no jumps at all, so their feet are always dark
+		m_Core.m_Jumped |= 2;
+	}
+	else if(m_Core.m_Jumps == 1 && m_Core.m_Jumped > 0)
+	{
+		// If the player has only one jump, each jump is the last one
+		m_Core.m_Jumped |= 2;
+	}
+	else if(m_Core.m_JumpedTotal < m_Core.m_Jumps - 1 && m_Core.m_Jumped > 1)
+	{
+		// The player has not yet used up all their jumps, so their feet remain light
+		m_Core.m_Jumped = 1;
+	}
+
+	if((m_Core.m_Super || m_Core.m_EndlessJump) && m_Core.m_Jumped > 1)
+	{
+		// Super players and players with infinite jumps always have light feet
+		m_Core.m_Jumped = 1;
+	}
+
+	int CurrentIndex = Collision()->GetMapIndex(m_Pos);
+	HandleSkippableTiles(CurrentIndex);
+	if(!m_Alive)
+		return;
+
+	// handle Anti-Skip tiles
+	std::vector<int> vIndices = Collision()->GetMapIndices(m_PrevPos, m_Pos);
+	if(!vIndices.empty())
+	{
+		for(int &Index : vIndices)
+		{
+			HandleTiles(Index);
+			if(!m_Alive)
+				return;
+		}
+	}
+	else
+	{
+		HandleTiles(CurrentIndex);
+		if(!m_Alive)
+			return;
+	}
+
+	// teleport gun
+	if(m_TeleGunTeleport)
+	{
+		GameServer()->CreateDeath(m_Pos, m_pPlayer->GetCid(), TeamMask());
+		m_Core.m_Pos = m_TeleGunPos;
+		if(!m_IsBlueTeleGunTeleport)
+			m_Core.m_Vel = vec2(0, 0);
+		GameServer()->CreateDeath(m_TeleGunPos, m_pPlayer->GetCid(), TeamMask());
+		GameServer()->CreateSound(m_TeleGunPos, SOUND_WEAPON_SPAWN, TeamMask());
+		m_TeleGunTeleport = false;
+		m_IsBlueTeleGunTeleport = false;
+	}
+
+	HandleBroadcast();
+}
+
+bool CCharacter::Freeze(int Seconds)
+{
+	if(Seconds <= 0 || m_Core.m_Super || m_Core.m_Invincible || m_FreezeTime > Seconds * Server()->TickSpeed())
+		return false;
+	if(m_FreezeTime == 0 || m_Core.m_FreezeStart < Server()->Tick() - Server()->TickSpeed())
+	{
+		m_Armor = 0;
+		m_FreezeTime = Seconds * Server()->TickSpeed();
+		m_Core.m_FreezeStart = Server()->Tick();
+		return true;
+	}
+	return false;
+}
+
+bool CCharacter::Freeze()
+{
+	return Freeze(g_Config.m_SvFreezeDelay);
+}
+
+bool CCharacter::Unfreeze()
+{
+	if(m_FreezeTime > 0)
+	{
+		m_Armor = 10;
+		if(m_Core.m_ActiveWeapon >= 0 && !m_Core.m_aWeapons[m_Core.m_ActiveWeapon].m_Got)
+			m_Core.m_ActiveWeapon = WEAPON_GUN;
+		m_FreezeTime = 0;
+		m_Core.m_FreezeStart = 0;
+		m_FrozenLastTick = true;
+		return true;
+	}
+	return false;
+}
+
+void CCharacter::ResetJumps()
+{
+	m_Core.m_JumpedTotal = 0;
+	m_Core.m_Jumped = 0;
+}
+
+void CCharacter::GiveWeapon(int Weapon, bool Remove)
+{
+	if(Weapon == WEAPON_NINJA)
+	{
+		if(Remove)
+			RemoveNinja();
+		else
+			GiveNinja();
+		return;
+	}
+
+	if(Remove)
+	{
+		if(GetActiveWeapon() == Weapon)
+			SetActiveWeapon(WEAPON_GUN);
+	}
+	else
+	{
+		m_Core.m_aWeapons[Weapon].m_Ammo = -1;
+	}
+
+	m_Core.m_aWeapons[Weapon].m_Got = !Remove;
+}
+
+void CCharacter::GiveAllWeapons()
+{
+	for(int i = WEAPON_GUN; i < NUM_WEAPONS - 1; i++)
+	{
+		GiveWeapon(i);
+	}
+}
+
+void CCharacter::ResetPickups()
+{
+	for(int i = WEAPON_SHOTGUN; i < NUM_WEAPONS - 1; i++)
+	{
+		m_Core.m_aWeapons[i].m_Got = false;
+		if(m_Core.m_ActiveWeapon == i)
+			m_Core.m_ActiveWeapon = WEAPON_GUN;
+	}
+}
+
+void CCharacter::SetEndlessHook(bool Enable)
+{
+	if(m_Core.m_EndlessHook == Enable)
+	{
+		return;
+	}
+	GameServer()->SendChatTarget(GetPlayer()->GetCid(), Enable ? "Endless hook has been activated" : "Endless hook has been deactivated");
+
+	m_Core.m_EndlessHook = Enable;
+}
+
+void CCharacter::Pause(bool Pause)
+{
+	m_Paused = Pause;
+	if(Pause)
+	{
+		GameServer()->m_World.m_Core.m_apCharacters[m_pPlayer->GetCid()] = nullptr;
+		GameServer()->m_World.RemoveEntity(this);
+
+		if(m_Core.HookedPlayer() != -1) // Keeping hook would allow cheats
+		{
+			ResetHook();
+			GameWorld()->ReleaseHooked(GetPlayer()->GetCid());
+		}
+		m_PausedTick = Server()->Tick();
+	}
+	else
+	{
+		m_Core.m_Vel = vec2(0, 0);
+		GameServer()->m_World.m_Core.m_apCharacters[m_pPlayer->GetCid()] = &m_Core;
+		GameServer()->m_World.InsertEntity(this);
+		if(m_Core.m_FreezeStart > 0 && m_PausedTick >= 0)
+		{
+			m_Core.m_FreezeStart += Server()->Tick() - m_PausedTick;
+		}
+	}
+}
+
+void CCharacter::DDRaceInit()
+{
+	m_Paused = false;
+	m_DDRaceState = ERaceState::NONE;
+	m_PrevPos = m_Pos;
+	std::fill(std::begin(m_aSetSavePos), std::end(m_aSetSavePos), false);
+	m_LastBroadcast = 0;
+	m_TeamBeforeSuper = 0;
+	m_Core.m_Id = GetPlayer()->GetCid();
+	m_TeleCheckpoint = 0;
+	m_Core.m_EndlessHook = g_Config.m_SvEndlessDrag;
+	if(g_Config.m_SvHit)
+	{
+		m_Core.m_HammerHitDisabled = false;
+		m_Core.m_ShotgunHitDisabled = false;
+		m_Core.m_GrenadeHitDisabled = false;
+		m_Core.m_LaserHitDisabled = false;
+	}
+	else
+	{
+		m_Core.m_HammerHitDisabled = true;
+		m_Core.m_ShotgunHitDisabled = true;
+		m_Core.m_GrenadeHitDisabled = true;
+		m_Core.m_LaserHitDisabled = true;
+	}
+	m_Core.m_Jumps = 2;
+
+	int Team = Teams()->m_Core.Team(m_Core.m_Id);
+
+	if(Teams()->TeamLocked(Team) && !Teams()->TeamFlock(Team))
+	{
+		for(int i = 0; i < MAX_CLIENTS; i++)
+		{
+			if(Teams()->m_Core.Team(i) == Team && i != m_Core.m_Id && GameServer()->m_apPlayers[i])
+			{
+				CCharacter *pChar = GameServer()->m_apPlayers[i]->GetCharacter();
+
+				if(pChar)
+				{
+					m_DDRaceState = pChar->m_DDRaceState;
+					m_StartTime = pChar->m_StartTime;
+				}
+			}
+		}
+	}
+
+	if(g_Config.m_SvTeam == SV_TEAM_MANDATORY && Team == TEAM_FLOCK)
+	{
+		GameServer()->SendStartWarning(GetPlayer()->GetCid(), "Please join a team before you start");
+	}
+}
+
+bool CCharacter::Rescue()
+{
+	if(m_aSetSavePos[GetPlayer()->m_RescueMode] && !m_Core.m_Super && !m_Core.m_Invincible)
+	{
+		if(m_LastRescue + (int64_t)g_Config.m_SvRescueDelay * Server()->TickSpeed() > Server()->Tick() && !Teams()->IsPractice(Team()))
+		{
+			char aBuf[256];
+			str_format(aBuf, sizeof(aBuf), "You have to wait %d seconds until you can rescue yourself", (int)((m_LastRescue + (int64_t)g_Config.m_SvRescueDelay * Server()->TickSpeed() - Server()->Tick()) / Server()->TickSpeed()));
+			GameServer()->SendChatTarget(GetPlayer()->GetCid(), aBuf);
+			return false;
+		}
+
+		m_LastRescue = Server()->Tick();
+		int StartTime = m_StartTime;
+		ERaceState DDRaceState = m_DDRaceState;
+		m_aRescueTee[GetPlayer()->m_RescueMode].Load(this);
+		// Don't load these from saved tee:
+		m_Core.m_Vel = vec2(0, 0);
+		m_Core.m_HookState = HOOK_IDLE;
+		m_StartTime = StartTime;
+		m_DDRaceState = DDRaceState;
+		m_SavedInput.m_Direction = 0;
+		m_SavedInput.m_Jump = 0;
+		// simulate releasing the fire button
+		if((m_SavedInput.m_Fire & 1) != 0)
+			m_SavedInput.m_Fire++;
+		m_SavedInput.m_Fire &= INPUT_STATE_MASK;
+		m_SavedInput.m_Hook = 0;
+		m_pPlayer->Pause(CPlayer::PAUSE_NONE, true);
+		return true;
+	}
+	return false;
+}
+
+CClientMask CCharacter::TeamMask()
+{
+	return Teams()->TeamMask(Team(), -1, GetPlayer()->GetCid());
+}
+
+void CCharacter::SetPosition(const vec2 &Position)
+{
+	m_Core.m_Pos = Position;
+}
+
+void CCharacter::Move(vec2 RelPos)
+{
+	m_Core.m_Pos += RelPos;
+}
+
+void CCharacter::ResetVelocity()
+{
+	m_Core.m_Vel = vec2(0, 0);
+}
+
+void CCharacter::SetVelocity(vec2 NewVelocity)
+{
+	m_Core.m_Vel = ClampVel(m_MoveRestrictions, NewVelocity);
+}
+
+// The method is needed only to reproduce 'shotgun bug' ddnet#5258
+// Use SetVelocity() instead.
+void CCharacter::SetRawVelocity(vec2 NewVelocity)
+{
+	m_Core.m_Vel = NewVelocity;
+}
+
+void CCharacter::AddVelocity(vec2 Addition)
+{
+	SetVelocity(m_Core.m_Vel + Addition);
+}
+
+void CCharacter::ApplyMoveRestrictions()
+{
+	m_Core.m_Vel = ClampVel(m_MoveRestrictions, m_Core.m_Vel);
+}
+
+void CCharacter::SwapClients(int Client1, int Client2)
+{
+	const int HookedPlayer = m_Core.HookedPlayer();
+	m_Core.SetHookedPlayer(HookedPlayer == Client1 ? Client2 : (HookedPlayer == Client2 ? Client1 : HookedPlayer));
+}
+void CCharacter::RunZombieAI()
+{
+	CNetObj_PlayerInput BotInput = {};
+	BotInput.m_TargetX = m_ZombieDir * 200;
+	BotInput.m_TargetY = -40;
+
+	if(m_ZombieJumpTimer > 0)
+		m_ZombieJumpTimer--;
+	if(m_ZombieHookTimer > 0)
+		m_ZombieHookTimer--;
+
+	// Find closest alive non-infected, non-super human player
+	float BestDist = 1e9f;
+	CCharacter *pBestTarget = nullptr;
+	for(int i = 0; i < MAX_CLIENTS; i++)
+	{
+		CPlayer *pPl = GameServer()->m_apPlayers[i];
+		if(!pPl || pPl->m_IsZombieBot || pPl->m_IsInfected || pPl->GetTeam() == TEAM_SPECTATORS)
+			continue;
+		CCharacter *pChr = pPl->GetCharacter();
+		if(!pChr || !pChr->IsAlive() || pChr->IsPaused() || pChr->IsSuper() || pChr->m_IsNpcZombie)
+			continue;
+
+		float d = distance(m_Pos, pChr->m_Pos);
+		if(d < BestDist)
+		{
+			BestDist = d;
+			pBestTarget = pChr;
+		}
+	}
+
+	if(pBestTarget)
+	{
+		vec2 ToTarget = pBestTarget->m_Pos - m_Pos;
+		m_ZombieDir = ToTarget.x >= 0.0f ? 1 : -1;
+		BotInput.m_TargetX = std::clamp((int)ToTarget.x, -400, 400);
+		BotInput.m_TargetY = std::clamp((int)ToTarget.y, -400, 400);
+
+		// Jump if target is higher or wall ahead
+		if(ToTarget.y < -48.0f && m_ZombieJumpTimer == 0)
+		{
+			if(IsGrounded() || (m_Core.m_Vel.y > 0.0f && m_Core.m_JumpedTotal < m_Core.m_Jumps - 1))
+			{
+				BotInput.m_Jump = 1;
+				m_ZombieJumpTimer = 14;
+			}
+		}
+
+		// Hook target if in range and line of sight, or hook ceiling to climb up
+		float HookRange = GetTuning(m_TuneZone)->m_HookLength;
+		if(m_Core.m_HookState == HOOK_GRABBED)
+		{
+			if(m_ZombieHookTimer > 0)
+				BotInput.m_Hook = 1;
+		}
+		else if(m_ZombieHookTimer == 0)
+		{
+			if(BestDist < HookRange * 0.9f && BestDist > 45.0f && !Collision()->IntersectLine(m_Pos, pBestTarget->m_Pos, nullptr, nullptr))
+			{
+				BotInput.m_Hook = 1;
+				m_ZombieHookTimer = 45;
+			}
+			else if(ToTarget.y < -80.0f)
+			{
+				vec2 HookProbe = m_Pos + normalize(vec2((float)m_ZombieDir * 0.6f, -1.0f)) * (HookRange * 0.85f);
+				vec2 HitPos;
+				if(Collision()->IntersectLine(m_Pos, HookProbe, &HitPos, nullptr))
+				{
+					int HitIdx = Collision()->GetPureMapIndex(HitPos);
+					int Tile = Collision()->GetTileIndex(HitIdx);
+					if(Tile != TILE_NOHOOK && Tile != TILE_FREEZE && Tile != TILE_DFREEZE && Tile != TILE_DEATH)
+					{
+						BotInput.m_TargetX = (int)(HitPos.x - m_Pos.x);
+						BotInput.m_TargetY = (int)(HitPos.y - m_Pos.y);
+						BotInput.m_Hook = 1;
+						m_ZombieHookTimer = 40;
+					}
+				}
+			}
+		}
+
+		// Attack with hammer when close
+		if(BestDist < 52.0f)
+		{
+			m_Core.m_ActiveWeapon = WEAPON_HAMMER;
+			if(Server()->Tick() % 4 == 0)
+				BotInput.m_Fire = 1;
+		}
+	}
+	else
+	{
+		// Wander around randomly when no targets
+		if(Server()->Tick() % 150 == 0)
+			m_ZombieDir = (Server()->Tick() / 150) % 2 == 0 ? 1 : -1;
+	}
+
+	// Hazard avoidance: scan ahead and below for freeze / death tiles or walls
+	auto IsHazardAt = [&](vec2 CheckPos) -> bool {
+		if(GameLayerClipped(CheckPos))
+			return true;
+		int Idx = Collision()->GetPureMapIndex(CheckPos);
+		int T1 = Collision()->GetTileIndex(Idx);
+		int T2 = Collision()->GetFrontTileIndex(Idx);
+		int Sw = Collision()->GetSwitchType(Idx);
+		return T1 == TILE_FREEZE || T1 == TILE_DFREEZE || T1 == TILE_DEATH ||
+		       T2 == TILE_FREEZE || T2 == TILE_DFREEZE || T2 == TILE_DEATH ||
+		       Sw == TILE_FREEZE || Sw == TILE_DFREEZE;
 	};
-	static constexpr int NUM_FIREBALL_ORBS = 69;
-	SFireballOrb m_aFireballOrbs[NUM_FIREBALL_ORBS];
-	bool m_FireballActive = false;
-	bool m_FireballHeld = false;
 
-	// extra weapon slots, see GiveExtraWeapon()
-	static constexpr int NUM_WEAPON_SLOTS = NUM_WEAPONS + NUM_EXTRA_WEAPONS;
-	bool m_aExtraGot[NUM_EXTRA_WEAPONS] = {};
-	int m_ActiveExtra = -1; // -1 = a normal weapon is selected
-	int CurrentSlot() const;
-	bool SlotGot(int Slot) const;
-	void SelectExtra(int Extra);
-	void DeselectExtra();
-	void FireLaserWeb();
+	vec2 AheadLow = m_Pos + vec2(m_ZombieDir * 42.0f, 16.0f);
+	vec2 AheadMid = m_Pos + vec2(m_ZombieDir * 36.0f, -8.0f);
+	vec2 AheadDrop = m_Pos + vec2(m_ZombieDir * 48.0f, 64.0f);
 
+	if(IsHazardAt(AheadLow) || IsHazardAt(AheadMid) || (!IsGrounded() && IsHazardAt(AheadDrop)))
+	{
+		if(m_ZombieJumpTimer == 0 && (IsGrounded() || m_Core.m_JumpedTotal < m_Core.m_Jumps - 1))
+		{
+			BotInput.m_Jump = 1;
+			m_ZombieJumpTimer = 15;
+		}
+		else
+		{
+			m_ZombieDir = -m_ZombieDir;
+		}
+	}
 
-public:
-	CGameTeams *Teams() { return m_pTeams; }
-	void SetTeams(CGameTeams *pTeams);
-	bool TrySetRescue(int RescueMode);
+	// Wall & stuck check -> jump / double jump or turn around
+	if(Collision()->CheckPoint(m_Pos + vec2(m_ZombieDir * 24.0f, 0.0f)))
+	{
+		if(m_ZombieJumpTimer == 0 && (IsGrounded() || m_Core.m_JumpedTotal < m_Core.m_Jumps - 1))
+		{
+			BotInput.m_Jump = 1;
+			m_ZombieJumpTimer = 12;
+		}
+	}
 
-	void FillAntibot(CAntibotCharacterData *pData);
-	void Pause(bool Pause);
-	bool Freeze(int Seconds);
-	bool Freeze();
-	bool Unfreeze();
-	void GiveAllWeapons();
-	void ResetPickups();
-	void ResetJumps();
-	ERaceState m_DDRaceState;
-	int Team();
-	bool CanCollide(int ClientId) override;
-	bool SameTeam(int ClientId);
-	void StopRecording();
-	bool m_NinjaJetpack;
+	if(distance(m_Pos, m_ZombieLastPos) < 2.0f)
+		m_ZombieStuckTicks++;
+	else
+		m_ZombieStuckTicks = 0;
+	m_ZombieLastPos = m_Pos;
 
-	// Extra (admin) weapon slots after the ninja: slot 7 = fireball, slot 8 = laser web.
-	// They take part in weapon scrolling and are saved by CSaveTee like the normal weapons.
-	bool HasExtraWeapon(int Extra) const;
-	// Select = true also switches to the new weapon right away
-	void GiveExtraWeapon(int Extra, bool Select = true);
-	void RemoveExtraWeapon(int Extra);
-	int ActiveExtraWeapon() const { return m_ActiveExtra; }
-	bool m_IsNpcZombie = false;
-	std::optional<int> m_NpcSnapId;
-	void RunZombieAI();
-	int m_ZombieTargetId = -1;
-	int m_ZombieDir = 1;
-	int m_ZombieJumpTimer = 0;
-	int m_ZombieHookTimer = 0;
-	int m_ZombieThinkTimer = 0;
-	vec2 m_ZombieLastPos = vec2(0.0f, 0.0f);
-	int m_ZombieStuckTicks = 0;
-	int m_TeamBeforeSuper;
-	int m_FreezeTime;
-	bool m_FrozenLastTick;
-	int m_TuneZone;
-	int m_TuneZoneOld;
-	int m_PainSoundTimer;
-	int m_LastMove;
-	int m_StartTime;
-	vec2 m_PrevPos;
-	int m_TeleCheckpoint;
+	if(m_ZombieStuckTicks > 35)
+	{
+		m_ZombieDir = -m_ZombieDir;
+		BotInput.m_Jump = 1;
+		m_ZombieStuckTicks = 0;
+	}
 
-	int m_TimeCpBroadcastEndTick;
-	int m_LastTimeCp;
-	int m_LastTimeCpBroadcasted;
-	float m_aCurrentTimeCp[MAX_CHECKPOINTS];
-
-	int m_TileIndex;
-	int m_TileFIndex;
-
-	int64_t m_LastStartWarning;
-	int64_t m_LastRescue;
-	bool m_LastRefillJumps;
-	bool m_LastPenalty;
-	bool m_LastBonus;
-	vec2 m_TeleGunPos;
-	bool m_TeleGunTeleport;
-	bool m_IsBlueTeleGunTeleport;
-	int m_StrongWeakId;
-
-	int m_SpawnTick;
-	int m_WeaponChangeTick;
-
-	// Setters/Getters because i don't want to modify vanilla vars access modifiers
-	int GetLastWeapon() const { return m_LastWeapon; }
-	void SetLastWeapon(int LastWeap) { m_LastWeapon = LastWeap; }
-	int GetActiveWeapon() const { return m_Core.m_ActiveWeapon; }
-	void SetActiveWeapon(int ActiveWeap) { m_Core.m_ActiveWeapon = ActiveWeap; }
-	void SetLastAction(int LastAction) { m_LastAction = LastAction; }
-	int GetArmor() const { return m_Armor; }
-	void SetArmor(int Armor) { m_Armor = Armor; }
-	CCharacterCore GetCore() { return m_Core; }
-	void SetCore(const CCharacterCore &Core) { m_Core = Core; }
-	const CCharacterCore *Core() const { return &m_Core; }
-	bool GetWeaponGot(int Type) { return m_Core.m_aWeapons[Type].m_Got; }
-	void SetWeaponGot(int Type, bool Value) { m_Core.m_aWeapons[Type].m_Got = Value; }
-	int GetWeaponAmmo(int Type) { return m_Core.m_aWeapons[Type].m_Ammo; }
-	void SetWeaponAmmo(int Type, int Value) { m_Core.m_aWeapons[Type].m_Ammo = Value; }
-	void SetNinjaActivationDir(vec2 ActivationDir) { m_Core.m_Ninja.m_ActivationDir = ActivationDir; }
-	void SetNinjaActivationTick(int ActivationTick) { m_Core.m_Ninja.m_ActivationTick = ActivationTick; }
-	void SetNinjaCurrentMoveTime(int CurrentMoveTime) { m_Core.m_Ninja.m_CurrentMoveTime = CurrentMoveTime; }
-
-	int GetLastAction() const { return m_LastAction; }
-	bool IsIdle() const { return !m_SavedInput.m_Direction && !m_SavedInput.m_Hook && !m_SavedInput.m_Jump && !(m_SavedInput.m_Fire & 1); }
-
-	bool HasTelegunGun() const { return m_Core.m_HasTelegunGun; }
-	bool HasTelegunGrenade() const { return m_Core.m_HasTelegunGrenade; }
-	bool HasTelegunLaser() const { return m_Core.m_HasTelegunLaser; }
-
-	bool HammerHitDisabled() const { return m_Core.m_HammerHitDisabled; }
-	bool ShotgunHitDisabled() const { return m_Core.m_ShotgunHitDisabled; }
-	bool LaserHitDisabled() const { return m_Core.m_LaserHitDisabled; }
-	bool GrenadeHitDisabled() const { return m_Core.m_GrenadeHitDisabled; }
-
-	void SetHammerHitDisabled(bool HammerHitDisabled) { m_Core.m_HammerHitDisabled = HammerHitDisabled; }
-	void SetShotgunHitDisabled(bool ShotgunHitDisabled) { m_Core.m_ShotgunHitDisabled = ShotgunHitDisabled; }
-	void SetGrenadeHitDisabled(bool GrenadeHitDisabled) { m_Core.m_GrenadeHitDisabled = GrenadeHitDisabled; }
-	void SetLaserHitDisabled(bool LaserHitDisabled) { m_Core.m_LaserHitDisabled = LaserHitDisabled; }
-
-	bool IsSuper() const { return m_Core.m_Super; }
-
-	CSaveTee &GetLastRescueTeeRef(int Mode = RESCUEMODE_AUTO) { return m_aRescueTee[Mode]; }
-	CTuningParams *GetTuning(int Zone) { return &TuningList()[Zone]; }
-};
-
-#endif
+	BotInput.m_Direction = m_ZombieDir;
+	OnDirectInput(&BotInput);
+	OnPredictedInput(&BotInput);
+}
