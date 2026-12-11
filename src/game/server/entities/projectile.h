@@ -5,6 +5,8 @@
 
 #include <game/server/entity.h>
 
+class CCharacter;
+
 class CProjectile : public CEntity
 {
 public:
@@ -54,6 +56,16 @@ private:
 	int m_DDRaceTeam;
 	bool m_IsSolo;
 	vec2 m_InitDir;
+
+	// caught in a laser web: the projectile hangs in the air until the web releases it or somebody touches it
+	bool m_Stuck = false;
+	bool m_WebImmune = false; // set after the web released the projectile, so it isn't caught again
+	int m_StuckEndTick = 0;
+	vec2 m_StuckPos = vec2(0.0f, 0.0f);
+	vec2 m_StuckDirection = vec2(0.0f, 0.0f);
+	void StickToWeb(vec2 Pos);
+	void TickStuck();
+	void DetonateInWeb(CCharacter *pToucher);
 
 public:
 	void SetBouncing(int Value);
