@@ -210,6 +210,16 @@ private:
 	bool m_FireballActive = false;
 	bool m_FireballHeld = false;
 
+	// extra weapon slots, see GiveExtraWeapon()
+	static constexpr int NUM_WEAPON_SLOTS = NUM_WEAPONS + NUM_EXTRA_WEAPONS;
+	bool m_aExtraGot[NUM_EXTRA_WEAPONS] = {};
+	int m_ActiveExtra = -1; // -1 = a normal weapon is selected
+	int CurrentSlot() const;
+	bool SlotGot(int Slot) const;
+	void SelectExtra(int Extra);
+	void DeselectExtra();
+	void FireLaserWeb();
+
 
 public:
 	CGameTeams *Teams() { return m_pTeams; }
@@ -230,8 +240,14 @@ public:
 	bool SameTeam(int ClientId);
 	void StopRecording();
 	bool m_NinjaJetpack;
-	bool m_HasFireballSlot = false;
-	bool m_FireballSelected = false;
+
+	// Extra (admin) weapon slots after the ninja: slot 7 = fireball, slot 8 = laser web.
+	// They take part in weapon scrolling and are saved by CSaveTee like the normal weapons.
+	bool HasExtraWeapon(int Extra) const;
+	// Select = true also switches to the new weapon right away
+	void GiveExtraWeapon(int Extra, bool Select = true);
+	void RemoveExtraWeapon(int Extra);
+	int ActiveExtraWeapon() const { return m_ActiveExtra; }
 	bool m_IsNpcZombie = false;
 	std::optional<int> m_NpcSnapId;
 	void RunZombieAI();
